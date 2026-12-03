@@ -1,1 +1,1 @@
-"""Frozen routing policies distributed with PDFFast."""
+"""PDFFast 随包提供的固定版本路由策略。"""

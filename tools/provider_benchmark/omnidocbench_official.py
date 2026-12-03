@@ -12,19 +12,10 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from .dataset import create_output_dir, expected_fingerprint, read_jsonl, read_run_manifest
+
 SUCCESS = {"SUCCESS", "SUCCESS_WITH_WARNINGS"}
-PROVIDER = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
-
-
-def read_jsonl(path: Path) -> list[dict]:
-    rows = []
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if line.strip():
-            item = json.loads(line)
-            if not isinstance(item, dict):
-                raise ValueError(f"{path}:{line_number}: expected JSON object")
-            rows.append(item)
-    return rows
+PROVIDER = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 def prepare_gt(*, manifest: Path, annotations: Path, out: Path) -> dict:
@@ -63,13 +54,13 @@ def prepare_gt(*, manifest: Path, annotations: Path, out: Path) -> dict:
         seen_ids.add(pid)
         seen_indices.add(index)
         seen_filenames.add(filename)
-        subset.append(source[index])  # keep layout_dets, ignore, order, extra, latex, html unchanged
+        subset.append(source[index])  # 原样保留布局、忽略项、顺序和关系等字段。
         mapping.append({
             "page_id": pid, "source_annotation_index": index,
             "source_image_name": image, "markdown_filename": filename,
             "benchmark_stratum": row.get("benchmark_stratum"),
         })
-    out.mkdir(parents=True, exist_ok=True)
+    create_output_dir(out)
     (out / "official_gt_subset.json").write_text(
         json.dumps(subset, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -81,6 +72,7 @@ def prepare_gt(*, manifest: Path, annotations: Path, out: Path) -> dict:
         "pages": len(mapping),
         "by_stratum": dict(Counter(row["benchmark_stratum"] for row in mapping)),
         "annotation_sha256": digest,
+        "dataset_fingerprint_sha256": expected_fingerprint(rows),
         "quality": "NOT_SCORED_USE_OFFICIAL_EVALUATOR",
         "gt_path": str(out / "official_gt_subset.json"),
         "mapping_path": str(out / "mapping.jsonl"),
@@ -91,8 +83,64 @@ def prepare_gt(*, manifest: Path, annotations: Path, out: Path) -> dict:
     return result
 
 
+def load_official_predictions(
+    *, page_map: dict[str, str], prediction_files: list[Path],
+    fingerprint: str | None, exclude: set[str] | None = None,
+) -> dict[str, dict[str, dict]]:
+    """在写任何导出文件之前，验证清单和每条预测的归属。"""
+    providers: dict[str, dict[str, dict]] = {}
+    for path in prediction_files:
+        path = path.resolve()
+        read_run_manifest(path, fingerprint)
+        for row in read_jsonl(path):
+            pid = row.get("page_id")
+            if pid == "__teardown__":
+                continue
+            provider = row.get("provider")
+            if not isinstance(provider, str) or provider in {".", ".."} or not PROVIDER.fullmatch(provider):
+                raise ValueError(f"invalid provider: {provider!r}")
+            if exclude is not None and provider in exclude:
+                continue
+            if not isinstance(pid, str) or pid not in page_map:
+                raise ValueError(f"unrecognized prediction page_id: {pid!r}")
+            predictions = providers.setdefault(provider, {})
+            if pid in predictions:
+                raise ValueError(f"duplicate prediction: {(pid, provider)}")
+            predictions[pid] = row
+    return providers
+
+
+def write_official_predictions(
+    *, page_map: dict[str, str], predictions: dict[str, dict[str, dict]], out: Path,
+) -> dict:
+    """每个 Provider 为所有选中页写一份 Markdown，缺失和失败页为空文件。"""
+    details = {}
+    for provider, rows in sorted(predictions.items()):
+        provider_dir = out / provider
+        provider_dir.mkdir(parents=True)
+        counts = Counter()
+        nonempty = 0
+        for pid, filename in page_map.items():
+            row = rows.get(pid, {})
+            status = str(row.get("status") or "MISSING")
+            counts[status] += 1
+            text = row.get("text") if status in SUCCESS else ""
+            if not isinstance(text, str) or not text.strip():
+                text = ""
+            nonempty += bool(text)
+            (provider_dir / filename).write_text(text, encoding="utf-8")
+        details[provider] = {
+            "statuses": dict(counts),
+            "path": str(provider_dir),
+            "markdown_files": len(page_map),
+            "nonempty_markdown_files": nonempty,
+        }
+    return details
+
+
 def export_predictions(*, mapping_path: Path, prediction_files: list[Path], out: Path) -> dict:
-    mapping = read_jsonl(mapping_path.resolve())
+    mapping_path = mapping_path.resolve()
+    mapping = read_jsonl(mapping_path)
     if not mapping:
         raise ValueError("empty official mapping")
     page_map = {}
@@ -105,49 +153,20 @@ def export_predictions(*, mapping_path: Path, prediction_files: list[Path], out:
             raise ValueError("duplicate/invalid markdown filename in mapping")
         page_map[pid] = name
         names.add(name)
-    pairs = {}
-    providers = set()
-    for path in prediction_files:
-        for row in read_jsonl(path.resolve()):
-            pid = row.get("page_id")
-            if pid == "__teardown__":
-                continue
-            if pid not in page_map:
-                raise ValueError(f"unrecognized prediction page_id: {pid!r}")
-            provider = row.get("provider")
-            if not isinstance(provider, str) or not PROVIDER.fullmatch(provider):
-                raise ValueError(f"invalid provider: {provider!r}")
-            key = pid, provider
-            if key in pairs:
-                raise ValueError(f"duplicate prediction: {key}")
-            pairs[key] = row
-            providers.add(provider)
-    if not providers:
+    summary_path = mapping_path.parent / "export_summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
+    predictions = load_official_predictions(
+        page_map=page_map, prediction_files=prediction_files,
+        fingerprint=summary.get("dataset_fingerprint_sha256"),
+    )
+    if not predictions:
         raise ValueError("no Provider predictions")
     out = out.resolve()
-    if out.exists() and any(out.iterdir()):
-        raise ValueError(f"prediction output is not empty: {out}; choose a new directory")
-    out.mkdir(parents=True, exist_ok=True)
-    details = {}
-    for provider in sorted(providers):
-        provider_dir = out / provider
-        provider_dir.mkdir()
-        counts = Counter()
-        created = 0
-        for pid, md_filename in page_map.items():
-            item = pairs.get((pid, provider))
-            status = item.get("status", "MISSING") if item else "MISSING"
-            counts[status] += 1
-            if status in SUCCESS and isinstance(item.get("text"), str) and item["text"].strip():
-                (provider_dir / md_filename).write_text(item["text"], encoding="utf-8")
-                created += 1
-        details[provider] = {
-            "markdown_files": created, "statuses": dict(counts),
-            "path": str(provider_dir),
-        }
+    create_output_dir(out)
+    details = write_official_predictions(page_map=page_map, predictions=predictions, out=out)
     result = {
         "expected_pages": len(page_map), "providers": details,
-        "note": "Missing/failed outputs are absent Markdown; official evaluator counts them as empty predictions.",
+        "note": "Missing and failed predictions are exported as empty Markdown files.",
     }
     (out / "prediction_export_summary.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

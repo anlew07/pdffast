@@ -1,4 +1,4 @@
-"""Read-only decisions about adjacent pages, without document ownership or ranges."""
+"""依据现有证据只读判定相邻页面之间的关系。"""
 
 from __future__ import annotations
 
@@ -15,12 +15,11 @@ _STRONG_CONTINUITY = frozenset({
     "VERIFIED_LOCAL_HEADER_FOOTER",
 })
 _STRONG_BOUNDARY = frozenset({
-    "RECOVERED_DOCUMENT_ANCHOR",
     "VERIFIED_INDEPENDENT_DOCUMENT_START",
     "VERIFIED_DIFFERENT_DOCUMENT_IDENTIFIER",
     "CONFIRMED_INTERNAL_PAGE_RESTART",
 })
-_WEAK_BOUNDARY = frozenset({"NATIVE_OBSERVED_HEADING", "LAYOUT_CHANGE"})
+_WEAK_BOUNDARY = frozenset({"RECOVERED_DOCUMENT_ANCHOR", "NATIVE_OBSERVED_HEADING", "LAYOUT_CHANGE"})
 _CONTEXT_ONLY = frozenset({
     "SAME_PROVIDER", "PACKAGE_PAGE_NUMBER_SEQUENCE", "WEAK_LAYOUT_SIMILARITY",
     "ABSENCE_OF_HEADING", "SAME_FALLBACK_ROUTE", "SIMILAR_OCR_CONFIDENCE",
@@ -59,47 +58,36 @@ class PageRelationDecision:
     evidence_refs: tuple[str, ...]
 
 
-def decide_adjacent_page_relation(
+def _preview_evidence(
     preview: ReconciledStructurePreview,
-    left_page: int,
-    right_page: int,
-    *,
-    corroborating_evidence: Iterable[PageRelationEvidence] = (),
-) -> PageRelationDecision:
-    """Classify one edge from explicit, traceable evidence only.
-
-    External CONFIRMED / VERIFIED categories must already have been checked
-    against their source; package-level numbering and provider identity cannot
-    be promoted by this function. A section heading alone is not a document
-    boundary. An accepted document anchor is a boundary cue, not page ownership.
-    """
-    if right_page != left_page + 1:
-        raise ValueError("page relation decision requires adjacent pages")
-    pages = {int(page["page_number"]) for page in preview.native_pages}
-    if left_page not in pages or right_page not in pages:
-        raise ValueError("both pages must exist in the Native preview")
-
-    evidence: list[PageRelationEvidence] = []
+    right_pages: set[int],
+) -> dict[int, list[PageRelationEvidence]]:
+    evidence: dict[int, list[PageRelationEvidence]] = {}
     for anchor in preview.recovered_anchors:
-        if isinstance(anchor, RecoveredDocumentAnchor) and anchor.page_number == right_page:
-            evidence.append(PageRelationEvidence(
-                kind="RECOVERED_DOCUMENT_ANCHOR", left_page=left_page,
-                right_page=right_page,
+        page = anchor.page_number
+        if isinstance(anchor, RecoveredDocumentAnchor) and page in right_pages:
+            evidence.setdefault(page, []).append(PageRelationEvidence(
+                kind="RECOVERED_DOCUMENT_ANCHOR", left_page=page - 1, right_page=page,
                 refs=(anchor.anchor_id, anchor.proposal_id, *anchor.candidate_refs),
-                detail="accepted recovered document boundary anchor on right page",
+                detail="recovered document title on right page; the page may be shared",
             ))
     for section in preview.native_sections:
-        if int(section.get("anchor_page") or 0) == right_page:
-            evidence.append(PageRelationEvidence(
-                kind="NATIVE_OBSERVED_HEADING", left_page=left_page,
-                right_page=right_page, refs=(str(section["section_id"]),),
+        page = int(section.get("anchor_page") or 0)
+        if page in right_pages:
+            evidence.setdefault(page, []).append(PageRelationEvidence(
+                kind="NATIVE_OBSERVED_HEADING", left_page=page - 1, right_page=page,
+                refs=(str(section["section_id"]),),
                 detail=str(section.get("title") or "observed Native heading"),
             ))
-    for item in corroborating_evidence:
-        if (item.left_page, item.right_page) != (left_page, right_page):
-            raise ValueError("corroborating evidence belongs to another edge")
-        evidence.append(item)
+    return evidence
 
+
+def _decide(
+    left_page: int,
+    right_page: int,
+    evidence: Iterable[PageRelationEvidence],
+) -> PageRelationDecision:
+    evidence = tuple(evidence)
     continuity = tuple(item for item in evidence if item.kind in _STRONG_CONTINUITY)
     boundary = tuple(item for item in evidence if item.kind in _STRONG_BOUNDARY | _WEAK_BOUNDARY)
     context = tuple(item for item in evidence if item.kind in _CONTEXT_ONLY)
@@ -120,20 +108,37 @@ def decide_adjacent_page_relation(
     )
 
 
+def decide_adjacent_page_relation(
+    preview: ReconciledStructurePreview,
+    left_page: int,
+    right_page: int,
+    *,
+    corroborating_evidence: Iterable[PageRelationEvidence] = (),
+) -> PageRelationDecision:
+    """结合原生结构和已核实的外部证据判定一对相邻页面。"""
+    if right_page != left_page + 1:
+        raise ValueError("page relation decision requires adjacent pages")
+    pages = {int(page["page_number"]) for page in preview.native_pages}
+    if left_page not in pages or right_page not in pages:
+        raise ValueError("both pages must exist in the Native preview")
+    evidence = _preview_evidence(preview, {right_page}).get(right_page, [])
+    for item in corroborating_evidence:
+        if (item.left_page, item.right_page) != (left_page, right_page):
+            raise ValueError("corroborating evidence belongs to another edge")
+        evidence.append(item)
+    return _decide(left_page, right_page, evidence)
+
+
 def decide_page_relations(
     preview: ReconciledStructurePreview,
     *,
     corroborating_evidence: Iterable[PageRelationEvidence] = (),
 ) -> tuple[PageRelationDecision, ...]:
-    """Classify existing adjacent pages; EOF never becomes a synthetic page."""
-    evidence_by_edge: dict[tuple[int, int], list[PageRelationEvidence]] = {}
-    for item in corroborating_evidence:
-        evidence_by_edge.setdefault((item.left_page, item.right_page), []).append(item)
+    """为相邻物理页建立关系，标题只作为可能存在页内切换的线索。"""
     pages = sorted({int(page["page_number"]) for page in preview.native_pages})
-    return tuple(
-        decide_adjacent_page_relation(
-            preview, left, right,
-            corroborating_evidence=evidence_by_edge.get((left, right), ()),
-        )
-        for left, right in zip(pages, pages[1:]) if right == left + 1
-    )
+    right_pages = [right for left, right in zip(pages, pages[1:]) if right == left + 1]
+    evidence = _preview_evidence(preview, set(right_pages))
+    for item in corroborating_evidence:
+        # 证据本身已验证是相邻页，超出本 PDF 页集合的证据不参与分类。
+        evidence.setdefault(item.right_page, []).append(item)
+    return tuple(_decide(right - 1, right, evidence.get(right, ())) for right in right_pages)

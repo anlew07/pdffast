@@ -1,25 +1,23 @@
-"""Stage 10.1 canonical document builder, shipped with PDFFast Core."""
+"""PDFFast Core 的规范文档构建入口。"""
 
 from __future__ import annotations
 
-import importlib.util
+import json
+from hashlib import sha256
 from pathlib import Path
-from types import ModuleType
 from typing import Any, Iterable, Mapping
 
-from pdffast.canonical.document_units import with_document_units
 from pdffast.structure_reconciliation.anchor_admission import DocumentAnchorAdmissionDecision
 from pdffast.structure_reconciliation.coverage import DocumentCoverageResult
 
+from ._assembly import assemble_document
+from .document_units import with_document_units
 
-def _load_implementation() -> ModuleType:
-    path = Path(__file__).with_name("_stage10_builder.py")
-    spec = importlib.util.spec_from_file_location("pdffast_stage10_builder", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"无法加载内置规范文档构建器：{path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+
+def canonical_digest(document: dict[str, Any]) -> str:
+    """对规范文档内容计算摘要，供渲染和验收核对同一份输入。"""
+    content = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return sha256(content.encode("utf-8")).hexdigest()
 
 
 def build_document(
@@ -36,9 +34,10 @@ def build_document(
     native_flow_data: Mapping[str, Any] | None = None,
     quality_data: Mapping[str, Any] | None = None,
     plan_data: Mapping[str, Any] | None = None,
+    compact_fallback_content: bool = False,
 ) -> dict[str, Any]:
-    """Build canonical data from the completed native and fallback artifacts."""
-    base = _load_implementation().build_document(
+    """从原生解析与回退处理产物构建规范文档。"""
+    base = assemble_document(
         Path(native_flow),
         Path(quality_gate),
         Path(provider_plan),
@@ -49,5 +48,6 @@ def build_document(
         native_flow_data=native_flow_data,
         quality_data=quality_data,
         plan_data=plan_data,
+        compact_fallback_content=compact_fallback_content,
     )
     return with_document_units(base, document_units, admissions)

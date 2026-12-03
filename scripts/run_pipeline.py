@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the PDFFast Core pipeline from PDF to final Markdown."""
+"""运行 PDFFast Core 的 PDF 解析流程并生成最终 Markdown。"""
 
 from __future__ import annotations
 
@@ -9,13 +9,18 @@ import sys
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 if __name__ == "__main__" and not __package__:
-    # Resolve the package from this script's checkout in direct-script mode.
+    # 直接运行脚本时，从当前工作区加载本项目的包。
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pdffast import ConfigurationError, PDFFastParser, PDFFastError, ParseExecutionError
+from pdffast import (
+    ConfigurationError, ExecutionTimeoutError, OutputValidationError,
+    PDFFastError, PDFFastParser, ParseExecutionError,
+)
 from pdffast.application.execution_contract import REQUEST_SCHEMA_VERSION
+from pdffast.config import DEFAULT_MAX_WALL_SECONDS
 from pdffast.runtime import ParseCancelledError
 
 
@@ -33,6 +38,7 @@ def _run_embedded(args: argparse.Namespace) -> int:
             project_root=args.project_root,
             output_root=args.output_root,
             provider_profile=args.provider_profile,
+            max_wall_seconds=args.max_wall_seconds,
         )
         with redirect_stdout(sys.stderr):
             result = parser.parse_request(args.pdf, request, case_id=args.case_id)
@@ -62,6 +68,12 @@ def main() -> int:
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--case-id", default=None)
     parser.add_argument("--provider-config", type=Path, default=None)
+    parser.add_argument(
+        "--max-wall-seconds",
+        type=float,
+        default=DEFAULT_MAX_WALL_SECONDS,
+        help="Core 单次解析预算（秒）",
+    )
     parser.add_argument("--provider-profile", type=Path, default=None, help="Local production profile JSON; complete four-route override")
     parser.add_argument(
         "--expected-input-sha256",
@@ -72,26 +84,37 @@ def main() -> int:
         return _run_embedded(args)
     if not args.pdf.is_file():
         parser.error(f"PDF 不存在: {args.pdf}")
-    run_id = args.run_id or datetime.now(timezone.utc).strftime("run_%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_id = args.run_id or f"run_{stamp}_{uuid4().hex}"
     if args.provider_profile is not None and args.provider_config is not None:
         parser.error("--provider-profile cannot be combined with --provider-config")
-    config = {}
-    if args.provider_profile is None:
-        config_path = args.provider_config or args.project_root / "configs/providers.json"
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-        if not isinstance(config.get("providers"), dict):
-            parser.error(f"provider config missing providers object: {config_path}")
-
-    result = PDFFastParser(
-        project_root=args.project_root,
-        output_root=args.output_root,
-        provider_configs=config.get("providers"),
-        provider_plugins=config.get("plugins"),
-        provider_chain_overrides=None if args.provider_profile else config.get("provider_chain_overrides"),
-        provider_profile=args.provider_profile,
-    ).parse(args.pdf, run_id=run_id, case_id=args.case_id)
-    # The actual document and evidence already exist on disk. Never dump
-    # canonical JSON or the entire Markdown body to a terminal/CI log.
+    try:
+        result = PDFFastParser(
+            project_root=args.project_root,
+            output_root=args.output_root,
+            provider_config_path=args.provider_config,
+            provider_profile=args.provider_profile,
+            max_wall_seconds=args.max_wall_seconds,
+        ).parse(args.pdf, run_id=run_id, case_id=args.case_id)
+    except ConfigurationError as exc:
+        parser.error(str(exc))
+    except (PDFFastError, ParseCancelledError) as exc:
+        if isinstance(exc, ExecutionTimeoutError):
+            status, code = "TIMEOUT", 124
+        elif isinstance(exc, OutputValidationError):
+            status, code = "AUDIT_FAILED", 2
+        elif isinstance(exc, ParseCancelledError):
+            status, code = "CANCELLED", 5
+        else:
+            status, code = exc.response_status, 3
+        print(f"Run ID: {run_id}", file=sys.stderr)
+        print(f"Status: {status}", file=sys.stderr)
+        print(f"Error: {exc.error_code} ({exc.stage})", file=sys.stderr)
+        if exc.log_path is not None and exc.log_path.is_file():
+            print(f"Log: {exc.log_path}", file=sys.stderr)
+        return code
+    # 文档与解析证据已写入产物文件。
+    # 终端和 CI 日志只输出状态与产物路径。
     audit_pass = result["structure_audit"]["validation"]["pass"] is True
     execution_status = (
         result.parser_provenance["execution_status"]

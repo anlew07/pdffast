@@ -15,7 +15,7 @@ def is_execution_run_id(value: object) -> bool:
 
 
 class _ExecutionFailure:
-    """Serialize stable public fields while retaining native exceptions for local callers."""
+    """序列化稳定的公开字段，并为本地调用方保留原始异常。"""
 
     error_code = "PARSE_EXECUTION_FAILED"
     response_status = "FAILED"
@@ -63,7 +63,7 @@ class PDFFastError(_ExecutionFailure, Exception):
 
 
 class ParseCancelledError(_ExecutionFailure, BaseException):
-    """Explicitly aborted work, never a recoverable Provider result."""
+    """工作被显式中止，应向调用方传播，不视为可恢复的服务商结果。"""
 
     error_code = "PARSE_CANCELLED"
     response_status = "CANCELLED"
@@ -82,7 +82,7 @@ class ConfigurationError(PDFFastError, ValueError):
 
 
 class RunReservationError(ConfigurationError):
-    """The output directory could not be reserved for this execution."""
+    """无法为本次执行预留输出目录。"""
 
     error_code = "RUN_RESERVATION_FAILED"
     stage = "run_reservation"
@@ -90,7 +90,7 @@ class RunReservationError(ConfigurationError):
 
 
 class InputUnavailableError(ConfigurationError):
-    """The requested PDF cannot be read or has no content."""
+    """请求的 PDF 无法读取或没有内容。"""
 
     error_code = "INPUT_UNAVAILABLE"
     stage = "input_validation"
@@ -102,7 +102,7 @@ class InputUnavailableError(ConfigurationError):
 
 
 class InputIdentityMismatchError(ConfigurationError):
-    """The PDF does not match the caller's expected SHA-256."""
+    """PDF 的 SHA-256 与调用方提供的预期值不一致。"""
 
     error_code = "INPUT_SHA256_MISMATCH"
     stage = "input_validation"
@@ -118,7 +118,7 @@ class InputIdentityMismatchError(ConfigurationError):
 
 
 class ProductionPreflightError(PDFFastError, RuntimeError):
-    """Production readiness could not be established before parsing."""
+    """解析前无法确认生产环境已就绪。"""
 
     status = "PREFLIGHT_FAILED"
     error_code = "PRODUCTION_PREFLIGHT_FAILED"
@@ -167,8 +167,15 @@ class ParseExecutionError(PDFFastError, RuntimeError):
         self.details = details if details is not None else {}
 
 
+class ExecutionTimeoutError(ParseExecutionError):
+    """本次解析的总运行预算已用尽。"""
+
+    error_code = "EXECUTION_TIMEOUT"
+    contract_message = "PDF execution exceeded its time budget."
+
+
 class OutputValidationError(ParseExecutionError):
-    """Locked artifact audit did not pass."""
+    """解析产物未通过验收。"""
 
     status = "OUTPUT_VALIDATION_FAILED"
     error_code = "OUTPUT_VALIDATION_FAILED"
@@ -178,14 +185,14 @@ class OutputValidationError(ParseExecutionError):
 
 
 class NoUsableResultError(OutputValidationError):
-    """Only placeholders or empty output survived rendering."""
+    """渲染后仅剩占位符或空输出。"""
 
     error_code = "NO_USABLE_RESULT"
     contract_message = "PDF execution produced no usable result."
 
 
 class ProviderExecutionError(ParseExecutionError):
-    """Provider execution failed to deliver the required result."""
+    """服务商执行未交付所需结果。"""
 
     error_code = "PROVIDER_EXECUTION_FAILED"
     stage = "provider_execution"

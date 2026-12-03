@@ -1,4 +1,4 @@
-"""Prepare and reconcile one-shot per-user launchd recovery jobs on macOS."""
+"""准备并协调 macOS 中按用户运行的一次性 launchd 恢复任务。"""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from pathlib import Path
 
 from pdffast.application.production_identity import code_identity
 from pdffast.process_supervisor import CORE_TERM_GRACE, supervise
-from pdffast.providers.workers import JsonLineWorker
+from pdffast.providers.runtime.workers import JsonLineWorker
 
 PREFIX = "local.pdffast.v1."
 ID = re.compile(r"[0-9a-f]{32}")
@@ -32,14 +32,16 @@ JOB_PID = re.compile(r"^\s*pid = ([1-9]\d*)\s*$", re.MULTILINE)
 SWEEP_FRESHNESS_SECONDS = 60
 CONTROLLER_LABEL = "local.pdffast.v1.reconcile"
 CONTROLLER_INTERVAL_SECONDS = 20
-CANCEL_TIMEOUT_SECONDS = 4.75  # Leaves room for CLI startup in JudgeAI's five-second window.
+CANCEL_TIMEOUT_SECONDS = 4.75  # 在 JudgeAI 的五秒窗口内给命令行启动留出时间。
 CANCEL_COOPERATIVE_SECONDS = CORE_TERM_GRACE + 0.5
+RECONCILE_LOCK_SECONDS = 0.1
+RECONCILE_JOB_SECONDS = 4.75
 POLL_SECONDS = 0.04
 _STATE_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError)
 
 
 class ControlError(RuntimeError):
-    """Stable deployment control failure."""
+    """部署控制的稳定失败类型。"""
 
     def __init__(self, code: str, detail: str | None = None) -> None:
         self.code = code
@@ -53,7 +55,7 @@ def _write(path: Path, data: dict, *, plist: bool = False, replace: bool = False
         tmp.flush()
         os.fsync(tmp.fileno())
         if replace:
-            # Only the sweep heartbeat is mutable. Keep the receipt path create-only.
+            # 只有扫描心跳可更新，回执路径仅允许首次创建。
             pending = Path(tmp.name).with_suffix(".publish")
             try:
                 os.link(tmp.name, pending)
@@ -193,8 +195,8 @@ def submit(root: Path, run: str) -> None:
             raise RuntimeError("lease expired or run already consumed")
         if _inspect(path, target) is not None:
             raise RuntimeError("run is already registered with launchd")
-        # Write-ahead submission prevents duplicate launch on an ambiguous
-        # controller crash between this point and launchd's acknowledgement.
+        # 先持久化提交记录，避免控制进程在此处和 launchd 确认之间
+        # 崩溃后重复启动任务。
         _write(path / "submitted.json", {"requested_at": time.time()})
         _checked(_launch("bootstrap", plan["domain"], str(path / "job.plist")))
 
@@ -286,7 +288,7 @@ def _bootout(path: Path, target: str, deadline: float) -> None:
         result = _launch("bootout", target, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         raise ControlError("LAUNCHD_UNAVAILABLE") from exc
-    # An external unload can race our verified request. Confirm absence either way.
+    # 外部卸载可能与已验证的请求并发，两种情况下都确认任务已移除。
     while _inspect(path, target, deadline=deadline) is not None:
         if result.returncode:
             raise ControlError("BOOTOUT_FAILED")
@@ -299,8 +301,8 @@ def _finish_cancel(path: Path, plan: dict, target: str, run: str, deadline: floa
     scope_path = path / "cancel-scope.json"
     if state is not None and not scope_path.exists():
         _write(scope_path, {"pgid": _active_pid(state)})
-    # An armed managed Supervisor watches the durable request and gives Core
-    # its existing TERM grace. A stopped or unresponsive Job is then booted out.
+    # 已启用的受管 Supervisor 观察持久化请求，并给 Core 保留现有的
+    # TERM 宽限时间。宽限期后卸载已停止或无响应的任务。
     cooperate_until = time.monotonic() + max(
         0, min(CANCEL_COOPERATIVE_SECONDS, requested_at + CANCEL_COOPERATIVE_SECONDS - time.time()),
     )
@@ -318,8 +320,8 @@ def _finish_cancel(path: Path, plan: dict, target: str, run: str, deadline: floa
     if group is not None:
         if type(group) is not int or group < 2:
             raise ControlError("INVALID_CLAIM")
-        # A durable numeric group is read-only evidence. It is never used
-        # as a signal target. Reuse of its number can only delay confirmation.
+        # 持久化的进程组编号仅用于核对，不向该编号发送信号。
+        # 编号被复用时至多延迟确认。
         while any(pgid == group for _, _, pgid, _ in _process_rows()):
             if time.monotonic() >= deadline:
                 return _cancel_report(run, "CANCEL_PENDING", "GROUP_NOT_EMPTY")
@@ -373,15 +375,15 @@ def cancel(root: Path, run: str) -> dict:
                 try:
                     state = _inspect(path, target, deadline=deadline)
                 except ControlError as exc:
-                    # Preserve a possibly successful natural exit until launchd
-                    # can verify it. Otherwise record revocation even during an outage.
+                    # 先保留可能已经自然成功退出的任务，等待 launchd 验证。
+                    # 无法保留时即使服务中断也记录撤销请求。
                     if exc.code != "LAUNCHD_UNAVAILABLE" or _supervisor_success(path):
                         raise
                     _write(path / "cancel.json", {"requested_at": time.time()})
                     return _cancel_report(run, "CANCEL_PENDING", exc.code)
                 if _supervisor_success(path):
-                    # Its success record won the Job lock. Give launchd time
-                    # to observe that exit before changing its disposition.
+                    # 该任务持有锁并记录了成功状态。
+                    # 在修改处置状态前，给 launchd 留出检测进程退出的时间。
                     while _active_pid(state) is not None:
                         time.sleep(min(POLL_SECONDS, _time_left(deadline)))
                         state = _inspect(path, target, deadline=deadline)
@@ -398,32 +400,57 @@ def cancel(root: Path, run: str) -> dict:
         return _cancel_report(run, "CANCEL_ERROR", "STATE_IO_ERROR")
 
 
-def reconcile(root: Path, run: str) -> dict:
-    """Re-open the durable intent after restart and act only by verified job label."""
+def _revoke_completed(
+    path: Path, target: str, deadline: float, *,
+    require_cleanup: bool, registered: bool = False,
+) -> None:
+    try:
+        if registered or _inspect(path, target, deadline=deadline) is not None:
+            _bootout(path, target, deadline)
+        # 成功回执先持久化，卸载后再标记。中途退出时可用同一 UUID 续做。
+        _write(path / "registration-revoked.json", {"confirmed_at": time.time()})
+    except _STATE_ERRORS:
+        # 成功回执依旧可读，定期扫描负责重试并报告清理错误。
+        if require_cleanup:
+            raise
+
+
+def reconcile(root: Path, run: str, *, require_cleanup: bool = False) -> dict:
+    """重启后重新读取持久化意图，只对已验证的任务标签执行操作。"""
     path, plan, target = _plan(root, run)
-    with _controller_lock(path):
-        if (path / "completed.json").exists():
-            return _read(path / "completed.json")
+    completion_path = path / "completed.json"
+    revoked_path = path / "registration-revoked.json"
+    # 保持公开回执内容不变，已清理的任务无需再等待任务锁或询问 launchd。
+    if revoked_path.is_file():
+        return _read(completion_path)
+    lock_seconds = RECONCILE_LOCK_SECONDS if require_cleanup else RECONCILE_JOB_SECONDS
+    with _controller_lock(path, deadline=time.monotonic() + lock_seconds):
+        deadline = time.monotonic() + RECONCILE_JOB_SECONDS
+        if completion_path.is_file():
+            receipt = _read(completion_path)
+            if not revoked_path.is_file():
+                _revoke_completed(path, target, deadline, require_cleanup=require_cleanup)
+            return receipt
         if (path / "cancelled.json").exists():
             reply = _read(path / "cancelled.json")
             if reply["receipt"]["verification"] == "LEASE_REVOKED":
-                # A delayed earlier bootstrap cannot claim, but might still register.
-                deadline = time.monotonic() + CANCEL_TIMEOUT_SECONDS
+                # 先前延迟的 bootstrap 无法领取任务，但仍可能完成注册。
                 if _inspect(path, target, deadline=deadline) is not None:
                     _bootout(path, target, deadline)
             return reply
         if (path / "cancel.json").exists():
-            return _resume_cancel(path, plan, target, run, time.monotonic() + CANCEL_TIMEOUT_SECONDS)
-        state = _inspect(path, target)
+            return _resume_cancel(path, plan, target, run, deadline)
+        state = _inspect(path, target, deadline=deadline)
         active = _active_pid(state) is not None
         completed = _completion(path, run, state)
         if completed is not None:
+            _revoke_completed(path, target, deadline, require_cleanup=require_cleanup, registered=True)
             return completed
         expired = time.time() >= plan["expires_at"]
         if active and (expired or (path / "stop.json").exists()):
             if not (path / "stop.json").exists():
                 _write(path / "stop.json", {"requested_at": time.time(), "reason": "LEASE_EXPIRED"})
-            _checked(_launch("bootout", target))
+            _bootout(path, target, deadline)
             return {"run_id": run, "state": "UNLOADED", "accepted_exit": False}
         if active:
             status = "RUNNING"
@@ -458,7 +485,7 @@ def _sweep_identity(root: Path, code: dict) -> dict:
 def reconcile_all(root: Path) -> list[dict]:
     root = _root(root)
     heartbeat = root / "reconcile-heartbeat.json"
-    with _controller_lock(root):
+    with _controller_lock(root, deadline=time.monotonic() + RECONCILE_JOB_SECONDS):
         sweep = {
             "identity": None, "status": "RUNNING",
             "monotonic_seconds": time.monotonic(), "unix_seconds": time.time(),
@@ -469,7 +496,7 @@ def reconcile_all(root: Path) -> list[dict]:
         for entry in sorted(root.iterdir()):
             if ID.fullmatch(entry.name) and (entry / "plan.json").is_file():
                 try:
-                    results.append(reconcile(root, entry.name))
+                    results.append(reconcile(root, entry.name, require_cleanup=True))
                 except _STATE_ERRORS as exc:
                     results.append({
                         "run_id": entry.name, "state": "RECONCILIATION_ERROR",
@@ -514,7 +541,7 @@ def _controller_plist(root: Path) -> dict:
 
 
 def install_controller(root: Path, domain: str) -> dict:
-    """Install a per-user LaunchAgent that runs reconcile-all every 20 seconds."""
+    """安装一个每 20 秒运行 reconcile-all 的用户级 LaunchAgent。"""
     root = _root(root)
     domain = _domain(domain)
     path = _controller_plist_path()
@@ -577,7 +604,7 @@ def install_controller(root: Path, domain: str) -> dict:
 
 
 def uninstall_controller(root: Path, domain: str) -> dict:
-    """Unload and remove the PDFFast periodic reconciliation LaunchAgent."""
+    """卸载并移除 PDFFast 周期协调的 LaunchAgent。"""
     root = _root(root)
     domain = _domain(domain)
     path = _controller_plist_path()
@@ -679,8 +706,8 @@ time.sleep(20)
 
 
 def _check_recovery(root: Path, domain: str, code: dict) -> None:
-    # Register in the actual spool so lease recovery can see this canary if
-    # the health caller dies. Only tear down a label verified against its plist.
+    # 在正式任务目录中注册探测任务，以便健康检查调用方退出后仍能
+    # 由租约恢复发现。只卸载与 plist 核对过的任务标签。
     with tempfile.TemporaryDirectory(dir=root, prefix=".health-job-") as directory:
         fixture = Path(directory)
         ready = fixture / "ready"
@@ -764,7 +791,7 @@ def health(root: Path, domain: str) -> dict:
             _root(root), domain, report["code_identity"],
         ), "CANARY_FAILED")
         if recovered:
-            # The sweep's freshness must still hold after the live Job probe.
+            # 完成任务在线探测后，仍须确认周期扫描的时间足够新。
             _health_check(checks, "controller", lambda: _check_controller(
                 _root(root), report["code_identity"], controller, domain,
             ), "SWEEP_INVALID")

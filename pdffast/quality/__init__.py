@@ -1,1 +1,1 @@
-"""Quality evidence and routing decisions."""
+"""汇总原生解析证据，并据此判定回退需求。"""

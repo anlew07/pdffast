@@ -13,6 +13,7 @@ import os
 import stat
 import string
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -39,12 +40,28 @@ def stat_identity(path: Path) -> dict[str, int]:
     }
 
 
+def measure_asset(path: Path) -> dict[str, Any]:
+    identity = stat_identity(path)
+    digest = sha256(path)
+    if stat_identity(path) != identity:
+        raise ValueError(f"读取期间模型文件发生变化：{path}")
+    return {"sha256": digest, "stat": identity}
+
+
 def resolve(root: Path, value: str) -> Path:
     expanded = string.Template(value).safe_substitute(
         {"HOME": str(Path.home()), "PDFFAST_PROJECT_ROOT": str(root)}
     )
     path = Path(expanded).expanduser()
     return path if path.is_absolute() else (root / path).resolve()
+
+
+def sync_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def write_manifest(path: Path, payload: dict[str, Any]) -> None:
@@ -59,17 +76,13 @@ def write_manifest(path: Path, payload: dict[str, Any]) -> None:
             os.fsync(stream.fileno())
         os.chmod(temporary, 0o444)
         os.replace(temporary, path)
-        descriptor = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        sync_directory(path.parent)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 
-def freeze_indra(root: Path, config: dict[str, Any]) -> Path:
+def prepare_indra(root: Path, config: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
     provider = config["providers"]["indra_local"]
     model_dir = resolve(root, provider["model_dir"])
     install_manifest = model_dir.parents[1] / "install_manifest.json"
@@ -84,19 +97,18 @@ def freeze_indra(root: Path, config: dict[str, Any]) -> Path:
         if relative.is_absolute() or ".." in relative.parts or not isinstance(expected, str):
             raise ValueError(f"invalid Indra model manifest entry: {name!r}")
         path = model_dir / relative
-        actual = sha256(path)
-        if actual != expected:
+        measured = measure_asset(path)
+        if measured["sha256"] != expected:
             raise ValueError(f"Indra model SHA-256 mismatch: {name}")
-        files[name] = {"sha256": actual, "stat": stat_identity(path)}
+        files[name] = measured
     output = resolve(root, provider["model_asset_manifest"])
-    write_manifest(output, {
+    return output, {
         "schema_version": "1.0", "provider": "indra_local", "revision": revision,
         "tools_config_sha256": None, "files": files,
-    })
-    return output
+    }
 
 
-def freeze_mineru(root: Path, config: dict[str, Any]) -> Path:
+def prepare_mineru(root: Path, config: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
     provider = config["providers"]["mineru_local"]
     raw_config_path = resolve(root, provider["env"]["MINERU_TOOLS_CONFIG_JSON"])
     raw_config = raw_config_path.read_bytes()
@@ -118,13 +130,45 @@ def freeze_mineru(root: Path, config: dict[str, Any]) -> Path:
         if not isinstance(name, str) or relative.is_absolute() or ".." in relative.parts:
             raise ValueError(f"invalid MinerU model asset path: {name!r}")
         path = model_root / relative
-        files[name] = {"sha256": sha256(path), "stat": stat_identity(path)}
+        files[name] = measure_asset(path)
     output = resolve(root, provider["model_asset_manifest"])
-    write_manifest(output, {
+    return output, {
         "schema_version": "1.0", "provider": "mineru_local", "revision": model_root.name,
         "tools_config_sha256": hashlib.sha256(raw_config).hexdigest(), "files": files,
-    })
-    return output
+    }
+
+
+def publish_manifests(prepared: tuple[tuple[Path, dict[str, Any]], ...]) -> None:
+    """先暂存全部清单，再逐个发布。发布异常时恢复已替换的旧文件。"""
+    if len({path.resolve() for path, _ in prepared}) != len(prepared):
+        raise ValueError("模型资产清单的输出路径必须不同")
+    with ExitStack() as cleanup:
+        ready = []
+        for target, payload in prepared:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staging = Path(cleanup.enter_context(
+                tempfile.TemporaryDirectory(dir=target.parent, prefix=".freeze-models-"),
+            ))
+            pending, backup = staging / "next.json", staging / "previous.json"
+            write_manifest(pending, payload)
+            if target.exists() or target.is_symlink():
+                os.link(target, backup, follow_symlinks=False)
+            ready.append((pending, target, backup))
+
+        published = []
+        try:
+            for pending, target, backup in ready:
+                os.replace(pending, target)
+                published.append((target, backup))
+            for parent in {target.parent for target, _ in published}:
+                sync_directory(parent)
+        except BaseException:
+            for target, backup in reversed(published):
+                if backup.exists() or backup.is_symlink():
+                    os.replace(backup, target)
+                else:
+                    target.unlink()
+            raise
 
 
 def main() -> int:
@@ -133,7 +177,10 @@ def main() -> int:
     args = parser.parse_args()
     root = args.root.expanduser().resolve()
     config = json.loads((root / "configs/providers.json").read_bytes())
-    for path in (freeze_indra(root, config), freeze_mineru(root, config)):
+    # 两套资产都通过校验后才开始写入，避免配置或模型缺失导致只更新一份。
+    prepared = (prepare_indra(root, config), prepare_mineru(root, config))
+    publish_manifests(prepared)
+    for path, _ in prepared:
         print(f"FROZEN: {path}")
     return 0
 

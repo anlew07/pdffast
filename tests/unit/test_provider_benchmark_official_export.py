@@ -99,6 +99,20 @@ def test_mismatched_fingerprint_rejected(tmp_path):
             annotations=annotations, manifest=manifest,
             prediction_files=[pred], output_dir=tmp_path / "bad",
         )
+    assert not (tmp_path / "bad").exists()
+
+
+def test_existing_official_output_is_not_reused(tmp_path):
+    annotations, manifest, pred, _ = fixture(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    old = out / "OmniDocBench.selected.json"
+    old.write_text("original")
+    with pytest.raises(ValueError, match="not empty"):
+        export_official_evaluation(
+            annotations=annotations, manifest=manifest, prediction_files=[pred], output_dir=out,
+        )
+    assert old.read_text() == "original"
 
 
 def test_wrong_source_image_rejected(tmp_path):

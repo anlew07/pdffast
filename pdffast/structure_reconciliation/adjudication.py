@@ -1,7 +1,7 @@
-"""Turn recovered heading candidates into non-authoritative structure proposals.
+"""根据恢复出的标题候选提出待确认的结构建议。
 
-This module consumes E4B candidates. It neither reads Provider output again nor
-changes Native ownership, page ranges, Canonical, or rendered documents.
+仅使用已提取的标题候选，无需重新读取服务商输出，
+同时保留原生归属、页范围、规范文档和渲染结果。
 """
 
 from __future__ import annotations
@@ -12,6 +12,9 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from .heading_candidates import RecoveredHeadingCandidate
+
+
+_STRUCTURED_HEADING_KINDS = {"MARKDOWN_HEADING", "EXPLICIT_HEADING_BLOCK"}
 
 
 @dataclass(frozen=True)
@@ -66,6 +69,16 @@ def _signal(candidate: RecoveredHeadingCandidate, key: str, default: float = 0.0
         return default
 
 
+def _heading_level(candidate: RecoveredHeadingCandidate) -> int:
+    value = candidate.signals.get("level")
+    if type(value) not in (int, str):
+        return 0
+    try:
+        return max(0, int(value))
+    except ValueError:
+        return 0
+
+
 def _order(entry: _Entry) -> tuple[int, float, str]:
     candidate = entry.candidate
     if candidate.raw_bbox:
@@ -77,7 +90,9 @@ def _can_combine(first: _Entry, second: _Entry) -> bool:
     a, b = first.candidate, second.candidate
     if a.evidence_kind != "OCR_VISUAL_LINE" or b.evidence_kind != "OCR_VISUAL_LINE":
         return False
-    if a.task_id != b.task_id or a.bbox_coordinate_space != b.bbox_coordinate_space:
+    if (a.task_id != b.task_id or a.provider != b.provider
+            or a.prediction_reference != b.prediction_reference
+            or a.bbox_coordinate_space != b.bbox_coordinate_space):
         return False
     if a.bbox_coordinate_space != "PROVIDER_INPUT_IMAGE" or not a.raw_bbox or not b.raw_bbox:
         return False
@@ -119,7 +134,7 @@ def _rejection_reason(
     if candidate.evidence_kind != "OCR_VISUAL_LINE":
         if (len(text) >= 30 and any(mark in text for mark in ("，", ","))
                 and text.endswith(("。", "."))
-                and int(candidate.signals.get("level") or 0) >= 2):
+                and _heading_level(candidate) >= 2):
             return "provider_heading_body_like_sentence"
         return None
     height = _signal(candidate, "relative_line_height")
@@ -147,10 +162,11 @@ def _role(group: list[_Entry]) -> str:
     if len(group) > 1:
         return "DOCUMENT_BOUNDARY_CANDIDATE"
     candidate = group[0].candidate
-    if candidate.evidence_kind in {"MARKDOWN_HEADING", "EXPLICIT_HEADING_BLOCK"}:
-        if int(candidate.signals.get("level") or 0) >= 2:
+    if candidate.evidence_kind in _STRUCTURED_HEADING_KINDS:
+        level = _heading_level(candidate)
+        if level >= 2:
             return "LOCAL_HEADING"
-        if candidate.block_index == 0:
+        if level == 1 and candidate.block_index == 0:
             return "DOCUMENT_BOUNDARY_CANDIDATE"
         return "UNKNOWN"
     if (_signal(candidate, "top_in_observed_ocr_extent", 1) <= .20
@@ -159,12 +175,50 @@ def _role(group: list[_Entry]) -> str:
     return "UNKNOWN"
 
 
+def _same_title_position(first: list[_Entry], second: list[_Entry]) -> bool:
+    for a, b in zip(first, second):
+        left, right = a.candidate.raw_bbox, b.candidate.raw_bbox
+        if left is None or right is None:
+            return False
+        tolerance = min(left["bottom"] - left["top"], right["bottom"] - right["top"]) / 2
+        if any(abs(left[key] - right[key]) > tolerance for key in ("x0", "top", "x1", "bottom")):
+            return False
+    return True
+
+
+def _repeated_visual_titles(groups: Iterable[list[_Entry]]) -> set[str]:
+    by_title: dict[tuple[str, ...], dict[int, list[list[_Entry]]]] = {}
+    for group in groups:
+        if len(group) > 1:
+            key = tuple(_text_key(entry.candidate.text) for entry in group)
+            by_page = by_title.setdefault(key, defaultdict(list))
+            by_page[group[0].candidate.page_number].append(group)
+
+    repeated: set[str] = set()
+    # 同一组标题连续三页出现在近似相同的位置，才按重复页眉处理。
+    for pages in by_title.values():
+        for page, groups_on_page in pages.items():
+            for first in groups_on_page:
+                for middle in pages.get(page + 1, ()):
+                    if not _same_title_position(first, middle):
+                        continue
+                    for last in pages.get(page + 2, ()):
+                        if _same_title_position(middle, last):
+                            repeated.update((first[0].ref, middle[0].ref, last[0].ref))
+    return repeated
+
+
+def _heading_key(candidate: RecoveredHeadingCandidate, text: str) -> tuple[str, str, str | None, str]:
+    return (candidate.task_id, candidate.provider, candidate.prediction_reference, _text_key(text))
+
+
 def adjudicate_recovered_heading_candidates(
     candidates: Iterable[RecoveredHeadingCandidate],
     *,
     native_flow: Mapping[str, Any],
+    include_judgments: bool = True,
 ) -> RecoveredStructureReport:
-    """Propose anchors from E4B evidence without assigning any page ownership."""
+    """根据标题候选提出锚点，范围限于候选页。"""
     ownership = {
         int(page["page_number"]): page.get("section_id")
         for page in native_flow.get("page_index", [])
@@ -181,8 +235,9 @@ def adjudicate_recovered_heading_candidates(
     judgments: list[CandidateJudgment] = []
     candidate_pages = set(entries_by_page)
 
+    page_groups: dict[int, tuple[list[tuple[list[_Entry], str | None]], list[list[_Entry]]]] = {}
     for page, page_entries in sorted(entries_by_page.items()):
-        rejected: list[tuple[_Entry, str]] = []
+        rejected: list[tuple[list[_Entry], str | None]] = []
         viable: list[_Entry] = []
         owner = ownership.get(page)
         for entry in sorted(page_entries, key=_order):
@@ -191,7 +246,7 @@ def adjudicate_recovered_heading_candidates(
                 repeated_pages=len(text_pages[_text_key(entry.candidate.text)]),
             )
             if reason:
-                rejected.append((entry, reason))
+                rejected.append(([entry], reason))
             else:
                 viable.append(entry)
 
@@ -201,19 +256,45 @@ def adjudicate_recovered_heading_candidates(
                 groups[-1].append(entry)
             else:
                 groups.append([entry])
+        visual_keys = set()
+        for group in groups:
+            if len(group) > 1:
+                parts = [entry.candidate.text for entry in group]
+                visual_keys.update(_heading_key(group[0].candidate, text) for text in (*parts, "".join(parts)))
+        independent_groups = []
+        for group in groups:
+            candidate = group[0].candidate
+            if (candidate.evidence_kind in _STRUCTURED_HEADING_KINDS
+                    and _heading_key(candidate, candidate.text) in visual_keys):
+                rejected.append((group, "same_prediction_visual_heading"))
+            else:
+                independent_groups.append(group)
+        page_groups[page] = (rejected, independent_groups)
+
+    repeats = _repeated_visual_titles(
+        group for _, groups in page_groups.values() for group in groups
+    )
+    for page, (planned, groups) in page_groups.items():
+        owner = ownership.get(page)
+        independent_groups = []
+        for group in groups:
+            if group[0].ref in repeats:
+                planned.append((group, "repeated_page_decoration"))
+            else:
+                independent_groups.append(group)
+        groups = independent_groups
         competing = len(groups) > 1 and any(len(group) > 1 for group in groups)
-        # Two unrelated single candidates on one page are also a conflict unless
-        # they are an obvious provider-reported hierarchy (level 1 + level 2).
+        # 同页两个不相关的独立候选亦视为冲突。
+        # 服务商明确给出一级和二级标题关系时除外。
         if len(groups) > 1 and all(group[0].candidate.evidence_kind == "OCR_VISUAL_LINE" for group in groups):
             competing = True
         if len(groups) > 1 and sum(
-            group[0].candidate.evidence_kind in {"MARKDOWN_HEADING", "EXPLICIT_HEADING_BLOCK"}
-            and int(group[0].candidate.signals.get("level") or 0) == 1
+            group[0].candidate.evidence_kind in _STRUCTURED_HEADING_KINDS
+            and _heading_level(group[0].candidate) == 1
             for group in groups
         ) > 1:
             competing = True
 
-        planned: list[tuple[list[_Entry], str | None]] = [([entry], reason) for entry, reason in rejected]
         planned.extend((group, None) for group in groups)
         planned.sort(key=lambda item: _order(item[0][0]))
 
@@ -225,7 +306,7 @@ def adjudicate_recovered_heading_candidates(
                 decision, reason, strength = "ACCEPTED_PROPOSAL", "adjacent_visual_title_lines", "STRONG"
             elif competing:
                 decision, reason, strength = "AMBIGUOUS", "competing_nonadjacent_candidates", "INSUFFICIENT"
-            elif group[0].candidate.evidence_kind in {"MARKDOWN_HEADING", "EXPLICIT_HEADING_BLOCK"}:
+            elif group[0].candidate.evidence_kind in _STRUCTURED_HEADING_KINDS:
                 decision, reason, strength = "AMBIGUOUS", "provider_heading_without_independent_boundary_evidence", "INSUFFICIENT"
             else:
                 decision, reason, strength = "AMBIGUOUS", "single_visual_line_without_boundary_evidence", "INSUFFICIENT"
@@ -250,7 +331,7 @@ def adjudicate_recovered_heading_candidates(
                     ),
                     "same_text_page_count": max(len(text_pages[_text_key(entry.candidate.text)]) for entry in group),
                     "provider_heading_is_evidence_only": any(
-                        entry.candidate.evidence_kind in {"MARKDOWN_HEADING", "EXPLICIT_HEADING_BLOCK"}
+                        entry.candidate.evidence_kind in _STRUCTURED_HEADING_KINDS
                         for entry in group
                     ),
                 },
@@ -258,10 +339,11 @@ def adjudicate_recovered_heading_candidates(
                 decision=decision, reason=reason,
             )
             proposals.append(proposal)
-            judgments.extend(CandidateJudgment(
-                candidate_ref=entry.ref, page_number=page, text=entry.candidate.text,
-                evidence_kind=entry.candidate.evidence_kind, proposal_id=proposal_id,
-                decision=decision, reason=reason,
-            ) for entry in group)
+            if include_judgments:
+                judgments.extend(CandidateJudgment(
+                    candidate_ref=entry.ref, page_number=page, text=entry.candidate.text,
+                    evidence_kind=entry.candidate.evidence_kind, proposal_id=proposal_id,
+                    decision=decision, reason=reason,
+                ) for entry in group)
 
     return RecoveredStructureReport(tuple(proposals), tuple(judgments))

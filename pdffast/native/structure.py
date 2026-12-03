@@ -10,18 +10,18 @@ from typing import Any, Iterator, TextIO
 
 
 # =============================================================================
-# Page Structure Builder v0.2.5
+# 页面结构构建器 v0.2.5
 # =============================================================================
 #
 # 输入：
 #
-#   Stage 1 Raw Evidence JSONL
+# 原始证据 JSONL
 #       +
-#   Stage 1 Page Profile JSON
+# 页面概况 JSON
 #       +
-#   Stage 3 Section Alignment JSON
+# 章节识别 JSON
 #       ↓
-#   Page Structure Candidate JSON
+# 候选页面结构 JSON
 #
 # 本阶段只回答：
 #
@@ -29,32 +29,32 @@ from typing import Any, Iterator, TextIO
 #
 # 当前识别：
 #
-#   - text
-#   - table
-#   - image
-#   - vector   （仅对 Stage 1 已判定为 vector_graphics 的页面保守启用）
+# - 文本（text）
+# - 表格（table）
+# - 图像（image）
+#   - 矢量图（vector）。仅对页面概况已判为 vector_graphics 的页面保守启用。
 #   - gridless_table_candidate（无线框/无边线但具有稳定二维列结构的候选）
 #
 # 本阶段明确不做：
 #
-#   - OCR
+# - 光学字符识别（OCR）
 #   - rowspan / colspan 恢复
 #   - 表头识别
 #   - 跨页表格拼接
 #   - 乱码 / 字体编码异常修复
-#   - 图片内容理解
+#   - 最终阅读顺序
 #   - 公式语义识别
 #   - 最终 reading order
-#   - Quality Gate
-#   - LLM-ready Document
+# - 质量判定
+# - 面向 LLM 的文档
 #
 # 核心原则：
 #
 #   1. 不重新打开 PDF。
-#   2. Raw Evidence 是事实，Structure Block 是候选结构。
-#   3. table_candidate != 最终正确表格。
-#   4. 不复制完整 chars / table cells；text block 仅保留轻量 source_word_indices provenance。
-#   5. Raw Evidence JSONL 按页流式读取，避免把整份字符级证据一次性装入内存。
+#   2. 原始证据记录观测事实，页面结构块只是候选。
+#   3. 表格候选仍待恢复和确认。
+#   4. 不复制完整字符或表格单元格，文本块仅保留轻量的源词索引 source_word_indices。
+#   5. 原始证据 JSONL 按页流式读取，避免一次性把全部字符证据装入内存。
 #
 # =============================================================================
 
@@ -67,7 +67,7 @@ STRUCTURE_SCHEMA_VERSION = "0.7"
 # 页面边界 / 跨页候选参数
 # =============================================================================
 
-# Stage 4 输出中的 bbox 必须是“当前物理页局部 bbox”。
+# 页面结构输出的 bbox 必须使用当前物理页的局部坐标。
 # Raw Evidence 中的原始几何不会被修改。
 PAGE_BBOX_EPSILON = 1e-6
 
@@ -84,8 +84,8 @@ CROSS_PAGE_TABLE_NEXT_TOP_RATIO = 0.25
 # 两个 table fragment 水平方向至少重合多少。
 CROSS_PAGE_TABLE_MIN_X_OVERLAP = 0.65
 
-# 两个 table fragment 宽度相似度至少多少：
-# min(widthA, widthB) / max(widthA, widthB)
+# 以两个表格片段中较窄的宽度除以较宽的宽度。
+# 公式为 min(widthA, widthB) / max(widthA, widthB)。
 CROSS_PAGE_TABLE_MIN_WIDTH_SIMILARITY = 0.70
 
 
@@ -123,7 +123,7 @@ TEXT_BLOCK_X_ALIGNMENT_RATIO = 0.04
 # =============================================================================
 #
 # 这里不依赖“是否画了表格线”，只看 native words 的二维重复排布。
-# Stage4 只产出 candidate，不在这里做跨页拼接、语义表头判断或 OCR。
+# 仅产出表格候选，跨页拼接、语义表头判断和 OCR 由后续模块负责。
 #
 # 目标场景：
 #   - 无横线/竖线，但连续多行稳定对齐成 3~8 列；
@@ -150,16 +150,16 @@ GRIDLESS_MAX_CANDIDATE_OVERLAP = 0.65
 # Image / region 参数
 # =============================================================================
 
-# 极小 image object 不升级成 Stage 4 image block。
-# 原始 image evidence 仍保存在 Stage 1，不会丢失。
+# 极小的图像对象不升级为独立的候选图像块。
+# 原始图像证据仍在原始证据快照中保留。
 MIN_IMAGE_AREA_RATIO = 0.0005
 
 # image 若几乎完整位于 table candidate 内，
-# Stage 4 不再额外生成一个独立 image block，避免重复结构。
+# 不重复生成独立的候选图像块。
 IMAGE_TABLE_CONTAINMENT_THRESHOLD = 0.90
 
 # vector_graphics 页面中，位于 table candidate 内的 vector object 不重复计入
-# aggregate vector block。
+# 聚合后的矢量图块。
 VECTOR_TABLE_CONTAINMENT_THRESHOLD = 0.90
 
 
@@ -188,10 +188,10 @@ def read_snapshot_meta(
     path: Path,
 ) -> dict[str, Any]:
     """
-    Stage 1 Snapshot JSONL 第一条有效记录必须是 meta。
+    原始证据快照 JSONL 的第一条有效记录必须是 meta。
 
-    这样 Stage 4 后续可以继续按页流式消费，
-    不需要把整份 Raw Evidence 读进内存。
+    这样页面结构构建就能继续按页流式处理，
+    无需把整份原始证据读进内存。
     """
     for line_number, line in enumerate(
         file,
@@ -297,7 +297,7 @@ def build_page_index(
 
 
 # =============================================================================
-# BBox
+# 边界框
 # =============================================================================
 
 
@@ -546,7 +546,7 @@ def point_inside_bbox(
 
 
 # =============================================================================
-# Page-local BBox / Boundary Fragment
+# 页内边界框与边界片段
 # =============================================================================
 
 
@@ -582,7 +582,7 @@ def bbox_overflow_info(
         越界本身不等于错误。
 
     对跨页表格、跨页文本片段、贴边图片来说，
-    这是一条需要留给 Stage 5 的结构证据。
+    这条结构证据需要留给后续的表格恢复。
     """
     left = max(
         0.0,
@@ -728,18 +728,18 @@ def add_page_local_geometry(
     page_height: float,
 ) -> None:
     """
-    Stage 4 中每个 block 同时保留两层含义：
+    页面结构的每个块同时保留两种坐标。
 
         original_bbox
-            原始结构几何，仅在发生越界时保存。
+            仅在发生越界时保存的原始几何位置。
 
         bbox
-            当前物理页上的局部结构几何，
-            后续 Stage 4 / Stage 5 的页内计算使用它。
+            当前物理页上的局部几何位置，
+            供页面结构构建及表格恢复中的页内计算使用。
 
     因此：
         “bbox 越过物理页”
-    不再自动解释为 Stage 4 失败。
+    不再自动视为页面结构构建失败。
     """
     bbox = normalize_bbox(
         block.get(
@@ -1047,20 +1047,20 @@ def build_cross_page_table_candidates(
     pages: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """
-    只建立“可能跨页”的候选关系，不在 Stage 4 合并表格。
+    只标记可能跨页的表格关系，具体合并由表格恢复负责。
 
     判断依据：
         1. 两页相邻；
         2. 同一章节/区域；
-        3. 前页 table 触底或发生底部越界；
-        4. 后页 table 位于页面顶部区域；
+        3. 前页表格触底或发生底部越界。
+        4. 后页表格位于页面顶部区域。
         5. 左右范围高度重合；
         6. 表格宽度相近。
 
-    Stage 5 才继续判断：
+    表格恢复继续判断以下情况。
         - 是否真的是同一张表
-        - 是否跨 row
-        - 是否跨 cell
+        - 行是否跨页
+        - 单元格是否跨页
         - 是否需要拼接文本
     """
     candidates: list[
@@ -1448,7 +1448,7 @@ def summarize_document_boundary_fragments(
 
 
 # =============================================================================
-# Complexity Prior / Degenerate Candidate
+# 复杂度先验与退化候选
 # =============================================================================
 
 
@@ -1456,11 +1456,11 @@ def build_complexity_prior(
     section_page: dict[str, Any],
 ) -> dict[str, Any]:
     """
-    基于 Stage 3 文档结构给出“解析复杂度先验”。
+    基于章节识别得到的文档结构给出解析复杂度先验。
 
     complexity_prior 不是质量判定，也不表示页面一定有问题。
-    它只表示后续 Stage 5 / OCR / Quality Gate / fallback
-    对该区域应保持多高的复杂结构警惕。
+    它只表示表格恢复、OCR、质量判定和回退处理
+    应在该区域采用多保守的结构判断。
     """
     zone_type = str(
         section_page.get("zone_type", "") or ""
@@ -1533,9 +1533,9 @@ def build_degenerate_candidate_record(
     complexity_prior: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
-    将无法作为正常 page block 的候选单独隔离。
+    单独隔离无法构成正常页面块的候选。
 
-    不修复乱码、不伪造 bbox、不删除 Stage 1 Raw Evidence。
+    保留原始证据，不修复乱码、补造边界框或删除记录。
     """
     candidate: dict[str, Any] = {
         "candidate_id": f"p{page_number:04d}_d{sequence:03d}",
@@ -1655,7 +1655,7 @@ def collect_unrepresented_raw_table_candidates(
     start_sequence: int,
     complexity_prior: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """保留 build_table_blocks 因 bbox 无法 normalize 而跳过的 Stage 1 表格候选。"""
+    """保留 build_table_blocks 因无法归一化边界框而跳过的原始表格候选。"""
     result: list[dict[str, Any]] = []
 
     for fallback_index, table in enumerate(raw_page.get("table_candidates", [])):
@@ -1749,7 +1749,7 @@ def summarize_document_degenerate_candidates(
 
 
 # =============================================================================
-# Table Blocks
+# 表格块
 # =============================================================================
 
 
@@ -1757,12 +1757,12 @@ def build_table_blocks(
     raw_page: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """
-    Stage 1 已经顺手运行过 pdfplumber TableFinder。
+    原始证据扫描时已经运行过 pdfplumber TableFinder。
 
-    Stage 4 不重新找一次表格，也不复制完整 cell/row 数据。
+    页面结构构建复用已有候选，无需重新查找表格或复制完整行和单元格数据。
 
-    这里只把现有 candidate 提升成 table block candidate，
-    并保留 source_table_index 作为 Stage 5 回查 Raw Evidence 的引用。
+    这里只将已有候选转换为候选表格块，
+    并保留 source_table_index 供表格恢复回查原始证据。
     """
     result: list[
         dict[str, Any]
@@ -1825,7 +1825,7 @@ def build_table_blocks(
 
 
 # =============================================================================
-# Image Blocks
+# 图像块
 # =============================================================================
 
 
@@ -1940,17 +1940,17 @@ def build_vector_blocks(
     table_blocks: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """
-    只在 Stage 1 已明确判定：
+    仅当页面概况明确满足以下条件时构建。
 
         primary_type == vector_graphics
 
-    时建立一个 aggregate vector block。
+    这时生成一个聚合后的矢量图块。
 
     这样避免：
 
-        普通表单页的大量 rect/line
+        这样可避免把普通表单页的大量矩形和线条
 
-    全部被重复当作 vector block。
+    重复当作矢量图块。
 
     当前不做图形内部语义分析。
     """
@@ -2029,7 +2029,7 @@ def build_vector_blocks(
 
 
 # =============================================================================
-# Text word filtering
+# 词元过滤
 # =============================================================================
 
 
@@ -2119,19 +2119,19 @@ def filter_text_words(
     excluded_word_indices: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     """
-    只排除 table 内文字，并保留 Stage 1 word provenance。
+    只排除表格内的文字，并保留原始证据中的词元来源。
 
-    source_word_index 使用 word 在 Stage 1 page.words 中的稳定下标。
-    后续 Stage6 应优先沿用这一明确来源，而不是仅凭 bbox
-    从整页 raw words 中重新猜测归属。
+    source_word_index 使用词元在原始证据 page.words 中的稳定下标。
+    恢复原生文本流时优先沿用明确的来源信息，
+    避免只根据边界框从整页词元中猜测归属。
 
-    不排除 image 内文字：
+    图像内的文字仍保留，来源可能包括以下情况。
 
-    - 扫描件可能自带 OCR/text layer
-    - mixed_image_text 可能存在真实 native text overlay
+    - 扫描件可能自带 OCR 文字层
+    - mixed_image_text 页面可能存在真实的原生文字叠加层
 
-    Stage 4 应保留这些证据，再通过 primary_type 标低置信度，
-    而不是提前删掉。
+    页面结构需保留这些证据，可通过 primary_type 提醒下游谨慎处理，
+    避免提前删除可能有效的内容。
     """
     result: list[
         dict[str, Any]
@@ -2154,7 +2154,7 @@ def filter_text_words(
         ):
             continue
 
-        # 不修改 Stage 1 原始 evidence；只在 Stage 4 内部副本上
+        # 原始证据保持原样，只在页面结构构建的内部副本上
         # 附加稳定来源索引。
         indexed_word = dict(word)
         indexed_word[
@@ -2170,7 +2170,7 @@ def filter_text_words(
 
 
 # =============================================================================
-# Gridless / borderless table candidates
+# 无网格或无边框的表格候选
 # =============================================================================
 
 
@@ -2241,8 +2241,8 @@ def gridless_text_reliable(rows: list[list[str]]) -> bool:
     if not text:
         return False
 
-    # pdfplumber 对坏字体映射常直接暴露 (cid:NNN)。这种页面应该留给
-    # Quality Gate / fallback，而不是在 Stage4 被提升成“可靠无线框表格”。
+    # pdfplumber 遇到字体映射异常时常直接输出 (cid:NNN)。此类页面留待
+    # 质量判定与回退处理，避免在页面结构构建时误判为可靠的无线框表格。
     if text.count("(cid:") >= 2:
         return False
 
@@ -2295,10 +2295,10 @@ def detect_gridless_table_candidates(
     existing_table_blocks: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """
-    从 Stage1 native words 中寻找“没有表格线、但二维列结构稳定”的候选。
+    从原始证据的原生词元中寻找没有表格线但二维列结构稳定的候选。
 
     规则只使用：
-      - 连续视觉 row；
+      - 连续的视觉行
       - x 方向稳定列带；
       - 行间距连续性；
       - 多行重复列占用。
@@ -2542,7 +2542,7 @@ def detect_gridless_table_candidates(
 
 
 # =============================================================================
-# Text lines
+# 文本行
 # =============================================================================
 
 
@@ -2765,7 +2765,7 @@ def build_text_lines(
 
 
 # =============================================================================
-# Column assignment
+# 栏位分配
 # =============================================================================
 
 
@@ -2776,14 +2776,14 @@ def assign_column(
     split_x_ratio: float,
 ) -> str:
     """
-    Stage 4 不重新检测 multi-column。
+    页面结构构建沿用已观测到的多栏布局信息。
 
-    直接复用 Stage 1：
+    直接使用页面概况的字段。
 
         multi_column
         column_split_x_ratio
 
-    并额外保留 spanning，避免把跨双栏标题硬塞进左/右栏。
+    额外保留 spanning，避免将跨栏标题硬分给左栏或右栏。
     """
     if not multi_column:
         return "single"
@@ -2809,7 +2809,7 @@ def assign_column(
 
 
 # =============================================================================
-# Text blocks
+# 文本块
 # =============================================================================
 
 
@@ -3104,7 +3104,7 @@ def build_text_blocks(
 
 
 # =============================================================================
-# Block order / stable IDs
+# 块顺序与稳定 ID
 # =============================================================================
 
 
@@ -3169,7 +3169,7 @@ def assign_block_ids(
 
 
 # =============================================================================
-# Page Structure
+# 页面结构
 # =============================================================================
 
 
@@ -3179,9 +3179,9 @@ def get_table_structure_status(
     degenerate_candidates: list[dict[str, Any]] | None = None,
 ) -> str:
     """
-    “没有 table block”不能直接解释成“页面没有表格”。
+    未生成表格块时，页面上仍可能有表格。
 
-    Stage 1 的 table_mode=auto 可能跳过某些页面。
+    原始证据扫描的 table_mode=auto 可能跳过某些页面。
     """
     if table_blocks:
         return "candidate_only"
@@ -3221,7 +3221,7 @@ def get_table_structure_status(
 
 
 # =============================================================================
-# Native vector checkbox detection
+# 检测原生矢量复选框
 # =============================================================================
 
 CHECKBOX_MIN_SIDE = 4.0
@@ -3312,9 +3312,9 @@ def _curve_is_diagonal_mark(curve: dict[str, Any], bbox: dict[str, float]) -> bo
 
 def detect_native_checkbox_controls(raw_page: dict[str, Any]) -> list[dict[str, Any]]:
     """
-    从 Stage1 curves 中检测小方框及内部勾线。
+    从原始证据的 curves 字段中检测小方框及内部勾线。
 
-    只使用几何：四边框 + 内部斜向小曲线 + 邻近 native label。
+    只使用方框的四条边、内部斜向小曲线及附近原生标签的几何位置。
     不使用字段名、页码、case_id 或业务字符串。
     """
     curves = raw_page.get("curves", [])
@@ -3516,16 +3516,16 @@ def build_page_structure(
     checkbox_controls = detect_native_checkbox_controls(raw_page)
 
     # -------------------------------------------------------------------------
-    # 1. Table
+    # 1. 表格
     # -------------------------------------------------------------------------
 
     table_blocks = build_table_blocks(
         raw_page
     )
 
-    # Stage4 v0.2.6：补充“无线框表格候选”与 native vector checkbox 控件。
+    # 页面结构构建 v0.2.6 补充无线框表格候选与原生矢量复选框控件。
     # 这里只基于 native words 的稳定二维列带生成 candidate；
-    # 不与 Stage1 table candidate 竞争，也不做跨页拼接。
+    # 与原始表格候选并存，跨页拼接由表格恢复负责。
     gridless_table_candidates = (
         detect_gridless_table_candidates(
             raw_page,
@@ -3542,7 +3542,7 @@ def build_page_structure(
     }
 
     # -------------------------------------------------------------------------
-    # 2. Image
+    # 2. 图像
     # -------------------------------------------------------------------------
 
     image_blocks = build_image_blocks(
@@ -3551,7 +3551,7 @@ def build_page_structure(
     )
 
     # -------------------------------------------------------------------------
-    # 3. Text
+    # 3. 文本
     # -------------------------------------------------------------------------
 
     text_blocks = build_text_blocks(
@@ -3673,14 +3673,14 @@ def build_page_structure(
             or 0
         ),
 
-        # Stage4 v0.2.6 supplemental native-layout evidence.
+        # 页面结构构建 v0.2.6 的补充原生版面证据。
         "checkbox_control_count": len(checkbox_controls),
         "checkbox_controls": checkbox_controls,
         "gridless_table_candidate_count": len(gridless_table_candidates),
         "gridless_table_candidates": gridless_table_candidates,
 
         # ---------------------------------------------------------------------
-        # Stage 1 prior
+        # 页面概况先验
         # ---------------------------------------------------------------------
 
         "page_profile": {
@@ -3707,7 +3707,7 @@ def build_page_structure(
         },
 
         # ---------------------------------------------------------------------
-        # Stage 3 document structure
+        # 章节识别结果
         # ---------------------------------------------------------------------
 
         "document_structure": {
@@ -3734,7 +3734,7 @@ def build_page_structure(
         },
 
         # ---------------------------------------------------------------------
-        # Stage 4 candidate blocks
+        # 候选页面结构块
         # ---------------------------------------------------------------------
 
         "block_count": len(blocks),
@@ -3756,7 +3756,7 @@ def build_page_structure(
         "degenerate_summary": degenerate_summary,
 
         # ---------------------------------------------------------------------
-        # Status
+        # 状态
         # ---------------------------------------------------------------------
 
         "reading_order_status": "not_resolved",
@@ -3833,7 +3833,7 @@ def build_page_structure(
 
 
 # =============================================================================
-# Input validation + entire document
+# 输入校验与整篇文档处理
 # =============================================================================
 
 
@@ -4162,9 +4162,9 @@ def build_document_structure(
             pages,
     }
 
-    # Stage 4 这里只做“结构构建自检”：
+    # 此处只检查页面结构构建本身，
     # 检查输入是否完整、block 是否自洽、bbox 是否有效、
-    # table candidate 是否在 Stage 4 中丢失等。
+    # 例如表格候选是否在构建过程中丢失。
     #
     # 这不是 Quality Gate：
     # 不代表表格内容正确、阅读顺序正确、OCR 正确。
@@ -4178,7 +4178,7 @@ def build_document_structure(
 
 
 # =============================================================================
-# Stage 4 Validation
+# 页面结构校验
 # =============================================================================
 
 
@@ -4196,7 +4196,7 @@ def validate_block_bbox(
     """
     验证 bbox 的结构合法性。
 
-    Stage 4 v0.2.2 开始区分：
+    页面结构从 v0.2.2 起区分两种坐标。
 
         bbox
             当前物理页局部几何，必须位于页面内。
@@ -4204,8 +4204,8 @@ def validate_block_bbox(
         original_bbox
             原始几何，允许因为跨页结构而越过当前物理页。
 
-    因此：
-        original_bbox 越界 != Stage 4 FAIL。
+    校验时，
+        original_bbox 允许越界。
     """
     normalized = normalize_bbox(
         bbox
@@ -4285,18 +4285,18 @@ def validate_stage4_page(
     page: dict[str, Any],
 ) -> dict[str, Any]:
     """
-    对单页做 Stage 4 内部一致性验证。
+    检查单页的页面结构内部一致性。
 
     FAIL：
-        Stage 4 自己构建出的数据已经不自洽，
-        不应该直接进入下一阶段。
+        页面结构构建生成的数据内部不一致，
+        不适合继续向下游传递。
 
     WARN：
         数据结构可继续使用，
         但存在值得后续检查的页面。
 
     PASS：
-        Stage 4 自身结构检查通过。
+        页面结构本身通过校验。
 
     注意：
         PASS 不等于“PDF 已解析正确”。
@@ -4351,7 +4351,7 @@ def validate_stage4_page(
         blocks = []
 
     # -------------------------------------------------------------------------
-    # 1. block_count / type_counts
+    # 1. 核对块数和各类型计数（block_count / type_counts）
     # -------------------------------------------------------------------------
 
     declared_block_count = int(
@@ -4671,7 +4671,7 @@ def validate_stage4_page(
             )
 
     # -------------------------------------------------------------------------
-    # 2. Stage 3 映射是否仍然存在
+    # 2. 章节识别的映射是否仍然存在
     # -------------------------------------------------------------------------
 
     document_structure = page.get(
@@ -4701,7 +4701,7 @@ def validate_stage4_page(
         )
 
     # -------------------------------------------------------------------------
-    # 3. Table candidate 是否在 Stage 4 中丢失
+    # 3. 表格候选是否在页面结构构建时丢失
     # -------------------------------------------------------------------------
 
     raw_counts = page.get(
@@ -5039,15 +5039,15 @@ def validate_stage4_result(
     result: dict[str, Any],
 ) -> dict[str, Any]:
     """
-    Stage 4 的验证只说明：
+    页面结构校验只检查以下问题。
 
         页面结构候选是否“自洽、完整、可继续处理”。
 
     特别说明：
 
-        跨页表格 / 跨页文本 / 边界图片产生的原始 bbox 越界，
-        只要已经保留 original_bbox 并生成合法 page-local bbox，
-        就属于“边界片段信息”，不计为 Stage 4 错误。
+        如果跨页表格、跨页文本或贴边图片的原始边界框越界，
+        同时保留了 original_bbox 并生成了合法的页内边界框，
+        则这些记录属于有效的边界片段。
 
     它不说明：
 
@@ -5057,7 +5057,7 @@ def validate_stage4_result(
         - OCR 已正确
         - 页面内容已经可以直接喂给 LLM
 
-    那些属于后续 Quality Gate / Recovery。
+    这些问题由后续质量判定及回退处理负责。
     """
     page_results = [
         validate_stage4_page(
@@ -5201,7 +5201,7 @@ def validate_stage4_result(
 
 
 # =============================================================================
-# Terminal Summary
+# 终端摘要
 # =============================================================================
 
 
@@ -5983,7 +5983,7 @@ def print_summary(
 
 
 # =============================================================================
-# CLI
+# 命令行入口
 # =============================================================================
 
 
@@ -5998,7 +5998,7 @@ def run_page_structure(
     section_alignment: dict[str, Any] | None = None,
     profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run Stage 4 through the package API while preserving its artifact format."""
+    """通过包接口构建页面结构，并保持原有产物格式。"""
     result = build_document_structure(
         snapshot_path=Path(snapshot_path),
         profile_path=Path(profile_path),

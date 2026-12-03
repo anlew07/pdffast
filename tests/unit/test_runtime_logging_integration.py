@@ -12,6 +12,7 @@ from pdffast.application.parse_service import ParseService
 from pdffast.config import ParserConfig
 from pdffast.errors import ConfigurationError, ParseExecutionError
 from pdffast.fallback.executor import execute_provider_plan, ProviderExecutionResult
+from pdffast.fallback.planner import FallbackPlan
 from pdffast.fallback.policy import ProviderExecutionPlan
 from pdffast.fallback.router import CapabilityPlan
 from pdffast.native.text_flow import TextFlowResult
@@ -50,7 +51,7 @@ def stub_calculation(monkeypatch):
         "run_profiler": {}, "run_section_discovery": {}, "run_page_structure": {},
         "run_table_recovery": {}, "create_text_flow_result": TextFlowResult({}, {}, {}, {}, {}),
         "create_evidence_report": EvidenceReport({}), "evaluate_evidence_report": QualityReport({}),
-        "create_fallback_plan": None, "create_capability_plan": CapabilityPlan({}),
+        "create_fallback_plan": FallbackPlan({"tasks": [], "summary": {"rendered_input_count": 0}}), "create_capability_plan": CapabilityPlan({}),
         "create_provider_execution_plan": ProviderExecutionPlan({"tasks": []}),
         "execute_provider_plan": ProviderExecutionResult({}, {"items": []}, []),
         "resolve_document_units_from_artifacts": ((), ()),
@@ -192,3 +193,43 @@ def test_http_v1_response_and_concurrent_request_run_ids(tmp_path, monkeypatch, 
         assert "canonical_completed" in log and "audit_completed" in log
         other = next(item for item in run_ids if item != run_id)
         assert other not in log
+
+def test_core_uses_one_deadline_and_checks_again_before_publishing(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from pdffast.errors import ExecutionTimeoutError
+    from pdffast.fallback import executor
+
+    stub_calculation(monkeypatch)
+    now = 20.0
+
+    def profile(**kwargs):
+        nonlocal now
+        now = 22.0
+        return {}
+
+    def execute(**kwargs):
+        assert kwargs["deadline"] == 25.0
+        return ProviderExecutionResult({}, {"items": []}, [])
+
+    def late_audit(*args, **kwargs):
+        nonlocal now
+        now = 25.0
+        return {"validation": {"pass": True}}
+
+    monkeypatch.setattr(runner, "monotonic", lambda: now, raising=False)
+    monkeypatch.setattr(executor, "monotonic", lambda: now)
+    monkeypatch.setattr(runner, "run_profiler", profile)
+    monkeypatch.setattr(runner, "execute_provider_plan", execute)
+    monkeypatch.setattr(runner, "audit", late_audit)
+
+    configured = replace(context(tmp_path), max_wall_seconds=5)
+    with pytest.raises(ExecutionTimeoutError, match="运行时限") as error:
+        runner.run_core_pipeline(
+            configured, execute_providers=True, provider_configs={},
+            registry=object(), normalizer=object(),
+        )
+
+    assert error.value.run_dir == configured.run_dir
+    assert error.value.log_path == configured.artifacts.diagnostics.pipeline_log
+    assert not configured.artifacts.result.manifest_json.exists()

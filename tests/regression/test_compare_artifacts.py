@@ -65,6 +65,16 @@ def test_markdown_requires_byte_equality() -> None:
     assert result.diff
 
 
+def test_json_comparison_reports_type_changes(tmp_path):
+    RootMapping, _, compare_json = _comparison_api()
+    left, right = tmp_path / "left.json", tmp_path / "right.json"
+    left.write_text('{"records": [{"has_table": true}]}')
+    right.write_text('{"records": [{"has_table": 1}]}')
+    result = compare_json(left, right, _roots(RootMapping))
+    assert not result.equal
+    assert "/records/0/has_table" in result.summary
+
+
 def test_cli_exit_code_distinguishes_equal_and_different() -> None:
     """Catches a regression command that reports differences but exits zero."""
     common = [

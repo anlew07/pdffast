@@ -4,7 +4,7 @@
 
 本文描述 V3 在当前生产闭包之外新增 Provider 的最小接入机制。V3 已采用对象传递的核心 Pipeline；本次只增加 Provider 的注册、标准化和候选链配置入口，**不改变 Native、Quality Gate、Capability Router、Canonical 构建及 Audit 的现有语义**。默认六引擎、冻结路由候选、已有 `CanonicalPrediction` 合同和 JudgeAI 固定版本均不变。历史 `stage` 字段仍供诊断和兼容使用，不表示按阶段文件流转。
 
-- `ProviderRegistry` 只接受六个内置 Provider，或从可信本地配置**显式注册**的插件；不进行自动发现。
+- 普通解析可为已支持的适配器类型配置实例名称，也可以从可信本地配置显式注册插件。锁定 Profile 的允许名单由部署约定管理。
 - 每个插件必须声明唯一名称、`kind`、Adapter 的 `factory` 和 Normalizer 的 `normalizer`（格式均为 `模块路径:可调用对象`）。不得覆盖六个内置生产名称。
 - `provider_chain_overrides` 是实验/部署时的显式策略开关：不设置就维持原来的固定候选链和默认输出行为。支持按 `capability_route` 或具体 `policy_class` 设置（后者优先）。
 - `runtime_enabled=true` 是**可执行**要求，`benchmark_enabled` 不控制生产路由。链上的每个 Provider 仍经完整闭包验证、Preflight 与 Canonical 标准化。
@@ -55,7 +55,7 @@ class MiniCPMOCRProvider:
     def close(self) -> None: ...
 ```
 
-Adapter 应处理其独立 Worker/SDK 的加载、推理、关闭，输出 `RawProviderResult`。不应从 Provider 内修改 Gate、Router、Canonical 构建或 Audit，也不应在返回结果中臆造结构关系。
+注册表创建实例时检查名称是否匹配，并确认四个生命周期方法均可调用。Adapter 负责加载、推理和关闭，输出 `RawProviderResult`。支持超时的自定义工具可用 `ProviderTask.deadline` 计算剩余时间，必要时实现 `set_deadline(deadline)` 约束初始化和预检。截止时间使用 `time.monotonic()` 的时钟。不应从 Provider 内修改 Gate、Router、Canonical 构建或 Audit，也不应在返回结果中臆造结构关系。
 
 ## 4. Normalizer 合同
 

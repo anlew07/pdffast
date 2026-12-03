@@ -73,6 +73,24 @@ def test_mineru_preflight_binds_config_bytes_and_model_assets(tmp_path):
         validate_asset_stat_snapshot(config)
 
 
+
+def test_explicit_hash_verification_accepts_reinstalled_identical_assets(tmp_path):
+    config, _, _, asset, payload = _mineru_config(tmp_path)
+    asset.rename(asset.with_suffix(".old"))
+    asset.write_bytes(payload)
+    packages = {"mineru": "3.4.5", "torch": "2.5", "torchvision": "0.20"}
+    with pytest.raises(RuntimeIdentityError, match="changed since freeze"):
+        _mineru(config, packages)
+
+    identity = _mineru(config, packages, verify_assets=True)
+    assert identity["asset_files_sha256"]["models/weights.safetensors"] == hashlib.sha256(payload).hexdigest()
+    validate_asset_stat_snapshot(config)
+
+    asset.write_bytes(b"modified after verification")
+    with pytest.raises(ProviderAssetIntegrityError, match="changed after preflight"):
+        validate_asset_stat_snapshot(config)
+
+
 def test_mineru_worker_uses_private_preflight_config_snapshot(tmp_path):
     import sys
 
@@ -111,3 +129,25 @@ def test_mineru_asset_hash_verification_rejects_mismatched_frozen_sha(tmp_path):
             config, {"mineru": "3.4.5", "torch": "2.5", "torchvision": "0.20"},
             verify_assets=True,
         )
+
+
+def test_locked_rapidocr_uses_the_assets_verified_by_registry(tmp_path):
+    from pdffast.providers.registry import ProviderConfigurationError, ProviderRegistry
+
+    model = tmp_path / "rapid_det_model.onnx"
+    payload = b"test model weights"
+    model.write_bytes(payload)
+    registry = ProviderRegistry(environment={"OMP_NUM_THREADS": "2"})
+    config = registry._prepare_config({
+        "kind": "rapidocr",
+        "runtime_enabled": True,
+        "required_artifact_sha256": {str(model): hashlib.sha256(payload).hexdigest()},
+    })
+    provider = registry.create("rapidocr_ch_light", config)
+    assert dict(provider.config["runtime_environment"]) == {"OMP_NUM_THREADS": "2"}
+    validate_asset_stat_snapshot(config)
+
+    model.rename(model.with_suffix(".old"))
+    model.write_bytes(payload)
+    with pytest.raises(ProviderConfigurationError, match="changed after preflight"):
+        registry.create("rapidocr_ch_light", config)

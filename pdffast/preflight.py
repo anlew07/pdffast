@@ -1,4 +1,4 @@
-"""Command line interface for production profile preflight."""
+"""生产配置预检的命令行入口。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from pathlib import Path
 
 from pdffast.application.production_identity import SCHEMA_VERSION
 from pdffast.application.production_preflight import preflight_production_profile
+from pdffast.errors import ConfigurationError
+from pdffast.runtime_format import log_mode
 
 
 class JsonArgumentParser(argparse.ArgumentParser):
@@ -31,6 +33,10 @@ def main() -> int:
         help="rehash frozen Indra and MinerU model files for an explicit release verification",
     )
     args = parser.parse_args()
+    try:
+        log_mode()
+    except ConfigurationError as exc:
+        parser.error(str(exc))
     with contextlib.redirect_stdout(sys.stderr):
         report = preflight_production_profile(
             project_root=args.project_root, provider_profile=args.provider_profile,

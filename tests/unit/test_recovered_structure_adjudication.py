@@ -164,3 +164,59 @@ def test_adjudication_does_not_write_canonical(tmp_path) -> None:
     before = canonical.read_bytes()
     adjudicate_recovered_heading_candidates([_ocr(1, "标题")], native_flow=_native(None))
     assert canonical.read_bytes() == before
+
+
+def test_unknown_provider_heading_level_is_ambiguous() -> None:
+    heading = _heading(1, "插件标题")
+    candidate = replace(heading, signals={"level": "H1"})
+    result = adjudicate_recovered_heading_candidates([candidate], native_flow=_native(None))
+    assert result.proposals[0].decision == "AMBIGUOUS"
+    assert result.proposals[0].suggested_role == "UNKNOWN"
+
+
+def test_repeated_composite_page_header_is_rejected() -> None:
+    items = [
+        candidate
+        for page in (1, 2, 3)
+        for candidate in (
+            _ocr(page, "资料汇编", top=100),
+            _ocr(page, "内部使用", top=150, relative_top=.12),
+        )
+    ]
+    result = adjudicate_recovered_heading_candidates(items, native_flow=_native(None, None, None))
+    assert len(result.proposals) == 3
+    assert all(proposal.reason == "repeated_page_decoration" for proposal in result.proposals)
+
+
+def test_repeated_composite_title_at_different_positions_is_preserved() -> None:
+    items = [
+        candidate
+        for page, top in enumerate((100, 300, 500), 1)
+        for candidate in (
+            _ocr(page, "同名独立文档", top=top),
+            _ocr(page, "标题第二行", top=top + 50, relative_top=.12),
+        )
+    ]
+    result = adjudicate_recovered_heading_candidates(items, native_flow=_native(None, None, None))
+    assert all(proposal.decision == "ACCEPTED_PROPOSAL" for proposal in result.proposals)
+
+
+def test_structured_heading_from_same_prediction_does_not_compete_with_visual_title() -> None:
+    items = [
+        _ocr(1, "资料汇编", top=100),
+        _ocr(1, "独立文档", top=150, relative_top=.12),
+        _heading(1, "资料汇编 独立文档"),
+    ]
+    result = adjudicate_recovered_heading_candidates(items, native_flow=_native(None))
+    accepted = [item for item in result.proposals if item.decision == "ACCEPTED_PROPOSAL"]
+    assert [item.title_parts for item in accepted] == [("资料汇编", "独立文档")]
+
+
+def test_structured_heading_from_different_prediction_still_competes() -> None:
+    items = [
+        _ocr(1, "资料汇编", top=100),
+        _ocr(1, "独立文档", top=150, relative_top=.12),
+        replace(_heading(1, "资料汇编 独立文档"), prediction_reference="different.json"),
+    ]
+    result = adjudicate_recovered_heading_candidates(items, native_flow=_native(None))
+    assert all(item.decision == "AMBIGUOUS" for item in result.proposals)

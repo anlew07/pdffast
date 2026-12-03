@@ -15,7 +15,7 @@ checkout 根目录和 Provider 配置解析。
 
 | Provider | 执行边界 | Python 环境 |
 |---|---|---|
-| RapidOCR | 主进程 | 仓库主环境 `.venv` |
+| RapidOCR | 常驻独立 Worker | 与 Core 相同的主环境 `.venv` |
 | PaddleOCR 文本 | 主进程 | 仓库主环境 `.venv` |
 | PaddleOCR-VL | 主进程 | 仓库主环境 `.venv` |
 | Docling | 独立 Worker | `runtimes/docling/.venv` |
@@ -23,7 +23,7 @@ checkout 根目录和 Provider 配置解析。
 | Marker | 独立 Worker / 子进程组 | `runtimes/marker/.venv` |
 | Indra | 独立 Worker | `runtimes/indra/.venv` |
 
-配置中的解释器路径均相对项目根目录，不应硬编码到某位开发者的 home 目录。
+配置中的解释器路径以项目根目录为基准。独立 Worker 脚本随 Python 包发布。Worker 的标准输出承载 JSONL 协议，标准错误的有界尾部按 Provider 记录。
 
 ## 2. 安装 Python 环境
 
@@ -33,7 +33,7 @@ checkout 根目录和 Provider 配置解析。
 uv sync --locked --extra dev --extra service
 ```
 
-主进程 OCR Provider：
+使用主环境的 OCR 工具：
 
 ```bash
 uv sync --locked --extra dev --extra service --extra runtime-main
@@ -50,7 +50,7 @@ uv sync --project runtimes/marker
 Indra：
 
 ```bash
-bash scripts/install_indra_runtime.sh
+INDRA_MODEL_REVISION="填入已批准的40位模型提交SHA" bash scripts/install_indra_runtime.sh
 ```
 
 主环境和隔离 Worker 的 `uv sync` 安装 Python 依赖。Indra 安装脚本还会获取配置的模型 revision；离线目标机应预先准备批准的资产。安装后仍需冻结资产、预检和运行验收。
@@ -109,7 +109,13 @@ Worker 的进程组与 sentinel 所有权由 Process Supervision 管理。不要
 真实模型推理、并发资源边界、进程回收和 OCR 内容准确率需要在目标部署环境单独验收。
 单元测试、Provider SUCCESS 和 Audit PASS 均不能代替真实 PDF 内容核验。
 
-## 6. 当前配置如何变更
+## 6. 解析时限
+
+Core 开始处理 PDF 时计算一次截止时间。默认预算为 1,800 秒，可通过 `ParserConfig(max_wall_seconds=...)` 或 CLI 的 `--max-wall-seconds` 设置。Worker 以剩余预算限制等待时间，执行器在耗尽后停止派发并返回失败。预算内正常耗尽候选链时，继续按任务策略处理。
+
+JudgeAI 的外层进程监管继续提供硬超时和进程组清理。进程内的原生库计算或不支持截止时间的自定义调用，需要外层监管才能强制结束。部署预检有自己的运行边界。
+
+## 7. 当前配置如何变更
 
 新增或替换 Provider Runtime 时，先审阅对应 `pyproject.toml`、`uv.lock`、Adapter、
 Normalizer、Registry、Preflight 和模型资产合同。变更配置后必须重新计算配置身份并执行

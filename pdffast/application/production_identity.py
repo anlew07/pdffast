@@ -1,4 +1,4 @@
-"""Canonical configuration identity shared by production preflight and Core."""
+"""计算生产预检与主流程使用的配置身份。"""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from pdffast.config import ParserConfig
-from pdffast.providers.registry import DEFAULT_ADAPTER_PATHS
+from pdffast.providers.runtime.registry import DEFAULT_ADAPTER_PATHS
 
 from .production_profile import ROOT, ProductionProfile
 
@@ -52,8 +52,7 @@ def code_identity() -> dict[str, Any]:
     if not package_sources or "application/production_identity.py" not in package_sources:
         raise ValueError("cannot identify loaded PDFFast package source")
 
-    # The standalone CLI is a production execution entrypoint, not part of the
-    # importable package tree. Bind its actual bytes into the same source identity.
+    # 独立 CLI 位于 Python 包之外，按实际文件内容计入源码身份。
     cli_path = ROOT / "scripts" / "run_pipeline.py"
     cli_bytes = cli_path.read_bytes() if cli_path.is_file() else None
     sources = {f"pdffast/{name}": value for name, value in package_sources.items()}
@@ -62,7 +61,7 @@ def code_identity() -> dict[str, Any]:
     commit = None
     dirty = None
     if (ROOT / ".git").exists():
-        # Git hooks and embedding applications can export a different checkout.
+        # Git hook 和嵌入式调用方可能设置了指向其他检出的环境变量。
         git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         git_env["GIT_OPTIONAL_LOCKS"] = "0"
 
@@ -79,8 +78,7 @@ def code_identity() -> dict[str, Any]:
             raise ValueError("invalid PDFFast Git revision")
         dirty = bool(git("status", "--porcelain=v1", "--untracked-files=all", "--",
                          "pdffast", "configs", "scripts/run_pipeline.py", "pyproject.toml", "uv.lock"))
-        # Git's assume-unchanged / skip-worktree index bits can suppress status
-        # output. Compare the production CLI's actual bytes directly to HEAD too.
+        # Git 索引标记可能隐藏工作区变更，额外将 CLI 文件与 HEAD 的内容逐字节比较。
         try:
             committed_cli = subprocess.run(
                 ["git", "-C", str(ROOT), "show", "HEAD:scripts/run_pipeline.py"],
@@ -100,8 +98,11 @@ def code_identity() -> dict[str, Any]:
             if name.startswith(f"{directory}/")
         }
         if label in {"evidence", "quality"}:
-            name = "quality/evidence.py" if label == "evidence" else "quality/gate.py"
-            relevant = {name: package_sources[name]}
+            module = "evidence" if label == "evidence" else "gate"
+            relevant = {
+                name: value for name, value in relevant.items()
+                if name == f"quality/{module}.py" or name.startswith(f"quality/{module}_")
+            }
         algorithms[label] = fingerprint(relevant)
     return {
         "pdffast_commit": commit, "source_dirty": dirty,
@@ -114,7 +115,6 @@ def build_identity(
     core_dependencies: dict[str, str],
 ) -> dict[str, Any]:
     code = code_identity()
-    plugins = snapshot.registry.plugin_normalizers
     effective_configs = snapshot.configs
     routes = snapshot.chains
     allowed = list(snapshot.allowed)
@@ -127,7 +127,7 @@ def build_identity(
         adapter_bindings[name] = plugin if plugin is not None else {
             "kind": kind,
             "factory": DEFAULT_ADAPTER_PATHS[kind],
-            "normalizer": plugins.get(name) or "pdffast.providers.normalization:normalize_prediction",
+            "normalizer": snapshot.registry.normalizer_entrypoint(name, kind),
         }
     semantic_input = {
         "schema_version": SCHEMA_VERSION,

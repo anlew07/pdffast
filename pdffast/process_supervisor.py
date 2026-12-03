@@ -1,4 +1,4 @@
-"""Run a trusted PDFFast Core in a dedicated macOS process group."""
+"""在独立的 macOS 进程组中运行可信的 PDFFast Core。"""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from pdffast.providers.workers import (
+from pdffast.providers.runtime.workers import (
     MANAGED_JOB_PGID,
     SUPERVISED_CORE_PID,
     JsonLineWorker,
@@ -97,7 +97,7 @@ def supervise(
     managed_job: bool = False,
     core_start_lock: Callable[[], contextlib.AbstractContextManager] = contextlib.nullcontext,
 ) -> dict:
-    """Return the raw Core status and verified cleanup state before acceptance."""
+    """在验收前返回 Core 的原始状态及已验证的清理状态。"""
     if sys.platform != "darwin":
         raise RuntimeError("process supervision is verified and supported on Darwin only")
     if not command or not math.isfinite(timeout) or timeout <= 0:
@@ -135,9 +135,10 @@ def supervise(
                 ),
             ], 0, 0)
             with core_start_lock():
-                os.write(write_gate, b"0" if managed_job and cancelled() else b"1")
+                reason = _stop_reason(started + timeout, owner_fd, cancelled)
+                os.write(write_gate, b"0" if reason else b"1")
         except BaseException:
-            # Before the gate opens the bootstrap cannot spawn Providers.
+            # 启动闸门打开前，bootstrap 不能启动服务商进程。
             if core is not None:
                 core.kill()
                 core.wait(timeout=GROUP_KILL_GRACE)
@@ -152,7 +153,7 @@ def supervise(
 
             report = _monitor(
                 core, queue, timeout, started, owner_fd, stop_requested,
-                job_group, guard.pid if guard else None,
+                job_group, guard.pid if guard else None, initial_reason=reason,
             )
             if guard is not None and report["cleanup_complete"]:
                 os.write(lease, b"D")
@@ -166,33 +167,34 @@ def supervise(
             raise
 
 
-def _monitor(core, queue, timeout, started, owner_fd, cancelled, job_group=None, guard_pid=None) -> dict:
+def _stop_reason(deadline, owner_fd, cancelled):
+    if cancelled():
+        return "CANCELLED"
+    if owner_fd is not None and select.select([owner_fd], [], [], 0)[0]:
+        return "OWNER_GONE"
+    return "TIMEOUT" if time.monotonic() >= deadline else None
+
+
+def _monitor(core, queue, timeout, started, owner_fd, cancelled, job_group=None, guard_pid=None, *, initial_reason=None) -> dict:
     exited = False
-    reason = "CORE_EXITED"
+    reason = initial_reason
     until = started + timeout
-    while True:
-        if cancelled():
-            reason = "CANCELLED"
+    while reason is None:
+        reason = _stop_reason(until, owner_fd, cancelled)
+        if reason is not None:
             break
-        if owner_fd is not None and select.select([owner_fd], [], [], 0)[0]:
-            # The pipe is a lifetime token. Either EOF or data closes the run.
-            reason = "OWNER_GONE"
-            break
-        left = until - time.monotonic()
-        if left <= 0:
-            reason = "TIMEOUT"
-            break
+        left = max(0, until - time.monotonic())
         if queue.control(None, 1, min(left, POLL_INTERVAL)):
             exited = True
-            break
+            reason = "CORE_EXITED"
 
     cleanup_started = time.monotonic()
     if not exited:
         _send(core.pid, signal.SIGTERM)
         exited = bool(queue.control(None, 1, CORE_TERM_GRACE))
 
-    # launchd owns the job group, including this Supervisor. Its exit hands
-    # remaining members back to launchd rather than signalling our own group.
+    # 启动任务的进程组由 launchd 管理，本 Supervisor 也属于该组。
+    # 退出时将其余成员交回 launchd，不向自身所在进程组发送信号。
     remaining = [pid for pid in _members(job_group or core.pid) if pid not in (core.pid, guard_pid)]
     residual_on_core_exit = reason == "CORE_EXITED" and bool(remaining)
     if job_group is None and (remaining or not exited):
@@ -204,8 +206,8 @@ def _monitor(core, queue, timeout, started, owner_fd, cancelled, job_group=None,
             deadline = time.monotonic() + GROUP_KILL_GRACE
             exited, remaining = _wait_group(core.pid, queue, exited, deadline)
 
-    # Do not poll or reap the Core until the last possible group signal is sent.
-    # Its unreaped PID prevents this PGID from being recycled for an unrelated task.
+    # 在最后一次可能的组信号发送前，避免轮询或回收 Core。
+    # 未回收的 PID 可阻止此 PGID 被无关任务复用。
     code = core.wait(timeout=0) if exited else None
     clean = exited and not remaining
     return {

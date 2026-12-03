@@ -1,8 +1,9 @@
-"""Semantic audit for Canonical DocumentUnit rendering."""
+"""审计规范文档中 DocumentUnit 的渲染语义。"""
 
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections import Counter
 from typing import Any
 
@@ -12,9 +13,10 @@ from pdffast.render.llm_ready import build_rendered_document
 
 _MARKER = re.compile(
     r"(?ms)^<!-- pdffast-document-unit: (?P<id>[^;\n]+); anchor-page: (?P<page>\d+) -->\n"
-    r"(?P<body>.*?)^【PDFFast文档边界结束】\n\n?"
+    r"(?P<body>^【PDFFast文档边界元数据[^\n]*\n"
+    r"(?:(?!^<!-- pdffast-document-unit:).)*?)^【PDFFast文档边界结束】\n\n?"
 )
-_SOURCE_PAGE = re.compile(r"<!-- source-page: (\d+) -->|<!-- source-pages: (\d+)-(\d+) -->")
+_SOURCE_PAGE = re.compile(r"(?m)^(?:<!-- source-page: (\d+) -->|<!-- source-pages: (\d+)-(\d+) -->)$")
 
 
 def _provenance_is_traceable(unit: dict[str, Any]) -> bool:
@@ -28,23 +30,18 @@ def _provenance_is_traceable(unit: dict[str, Any]) -> bool:
         return False
     tasks = []
     for candidate in candidates:
-        match = re.fullmatch(rf"p{page:04d}:([^:]+):\d{{4}}", candidate)
+        match = re.fullmatch(rf"p{page:04d}:(.+):[0-9]{{4,}}", candidate)
         if match is None:
             return False
         tasks.append(match.group(1))
     linked = refs - {anchor_ref, proposal_ref, *candidates}
-    return any(task in ref for task in tasks for ref in linked)
+    filenames = {ref.replace("\\", "/").rsplit("/", 1)[-1] for ref in linked}
+    return all(f"{task}.json" in filenames for task in tasks)
 
 
-def _near_source_page(markdown: str, position: int, page: int) -> bool:
-    comments = list(_SOURCE_PAGE.finditer(markdown))
-    adjacent = (
-        next((item for item in reversed(comments) if item.start() < position), None),
-        next((item for item in comments if item.start() > position), None),
-    )
-    for item in adjacent:
-        if item is None:
-            continue
+def _near_source_page(comments: list[re.Match[str]], position: int, page: int) -> bool:
+    index = bisect_left(comments, position, key=lambda item: item.start())
+    for item in comments[max(0, index - 1):index + 1]:
         if item.group(1) is not None and int(item.group(1)) == page:
             return True
         if item.group(2) is not None and int(item.group(2)) <= page <= int(item.group(3)):
@@ -53,7 +50,7 @@ def _near_source_page(markdown: str, position: int, page: int) -> bool:
 
 
 def audit_document_units(canonical: dict[str, Any], markdown: str | None) -> dict[str, Any]:
-    """Check published units against their Markdown presentation without rerunning discovery."""
+    """对照 Markdown 核对已发布的文档单元，无需重新识别。"""
     errors: list[str] = []
     units = canonical.get("document_units") or []
     if not isinstance(units, list):
@@ -76,7 +73,7 @@ def audit_document_units(canonical: dict[str, Any], markdown: str | None) -> dic
     if any(error.startswith("DocumentUnit schema invalid") or error == "document_units must be an array" for error in errors):
         return {
             "status": "FAIL", "units": len(units),
-            "rendered_markers": markdown.count("<!-- pdffast-document-unit:") if markdown is not None else 0,
+            "rendered_markers": 0,
             "provenance_checked": 0, "body_unchanged": None, "errors": errors,
         }
 
@@ -94,14 +91,23 @@ def audit_document_units(canonical: dict[str, Any], markdown: str | None) -> dic
     if markdown is None:
         if units:
             errors.append("DocumentUnit Markdown unavailable for semantic audit")
-    else:
-        matches = list(_MARKER.finditer(markdown))
+    elif units:
+        baseline = dict(canonical, document_units=[])
+        baseline_markdown, _ = build_rendered_document(baseline)
+        matches = []
+        body_parts = []
+        cursor = removed = 0
+        for match in _MARKER.finditer(markdown):
+            # 先对照原正文，保留源文档中合法引用的整段标记。
+            if baseline_markdown.startswith(match[0].rstrip("\n"), match.start() - removed):
+                continue
+            matches.append(match)
+            body_parts.append(markdown[cursor:match.start()])
+            cursor = match.end()
+            removed += match.end() - match.start()
+        body_parts.append(markdown[cursor:])
         rendered_markers = len(matches)
-        starts = markdown.count("<!-- pdffast-document-unit:")
-        headers = markdown.count("【PDFFast文档边界元数据")
-        ends = markdown.count("【PDFFast文档边界结束】")
-        if len({starts, headers, ends, rendered_markers}) != 1:
-            errors.append("DocumentUnit marker delimiters malformed or unmatched")
+        page_comments = list(_SOURCE_PAGE.finditer(markdown))
         by_id = {unit["document_id"]: unit for unit in units if isinstance(unit, dict) and isinstance(unit.get("document_id"), str)}
         counts = Counter(match.group("id") for match in matches)
         for document_id in by_id:
@@ -133,17 +139,13 @@ def audit_document_units(canonical: dict[str, Any], markdown: str | None) -> dic
             )
             if int(match.group("page")) != page or match.group("body") != expected_body:
                 errors.append(f"DocumentUnit marker semantics differ from Canonical: {match.group('id')}")
-            if not _near_source_page(markdown, match.start(), page):
+            if not _near_source_page(page_comments, match.start(), page):
                 errors.append(f"DocumentUnit marker is away from anchor page: {match.group('id')}")
             if re.search(r"(?m)^#{1,6}\s", match.group("body")):
                 errors.append(f"DocumentUnit marker became a Section heading: {match.group('id')}")
         if pages != sorted(pages):
             errors.append("DocumentUnit marker pages are out of rendering order")
-        stripped = _MARKER.sub("", markdown)
-        baseline = dict(canonical)
-        baseline["document_units"] = []
-        baseline_markdown, _ = build_rendered_document(baseline)
-        body_unchanged = stripped == baseline_markdown
+        body_unchanged = "".join(body_parts) == baseline_markdown
         if not body_unchanged:
             errors.append("DocumentUnit markers changed base record or fallback Markdown")
 

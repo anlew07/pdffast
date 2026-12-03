@@ -1,4 +1,4 @@
-"""Internal evidence boundary for future structure reconciliation."""
+"""为后续结构协调提供内部证据边界。"""
 
 from .heading_candidates import (
     RecoveredHeadingCandidate,

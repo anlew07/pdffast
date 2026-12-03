@@ -1,4 +1,4 @@
-"""Internal document-unit contract; no page or record ownership is inferred here."""
+"""定义文档单元的内部数据契约，范围限于显式证据。"""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ class DocumentUnit:
 
 
 def section_parent_map(units: Iterable[DocumentUnit]) -> dict[str, str]:
-    """Validate that each section has at most one document parent."""
+    """验证每个章节最多只有一个上级文档。"""
     parents: dict[str, str] = {}
     document_ids: set[str] = set()
     for unit in units:
@@ -83,7 +83,7 @@ def create_document_units(
     *,
     admissions: Iterable[DocumentAnchorAdmissionDecision] = (),
 ) -> tuple[DocumentUnit, ...]:
-    """Create explicit provisional/admitted units without inferring page ownership."""
+    """依据显式证据创建暂定或已接纳的文档单元。"""
     confirmed: dict[str, DocumentAnchorAdmissionDecision] = {}
     for decision in admissions:
         if decision.status != "ANCHOR_CONFIRMED":

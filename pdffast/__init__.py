@@ -1,10 +1,11 @@
-"""PDFFast V3 public Python package API."""
+"""PDFFast V3 的公开 Python API。"""
 
 __version__ = "0.1.0"
 from .application.production_preflight import preflight_production_profile
 from .config import ParserConfig
 from .errors import (
     ConfigurationError,
+    ExecutionTimeoutError,
     InputIdentityMismatchError,
     InputUnavailableError,
     OutputValidationError,
@@ -18,6 +19,7 @@ from .result import ParseResult
 
 __all__ = [
     "ConfigurationError",
+    "ExecutionTimeoutError",
     "InputIdentityMismatchError",
     "InputUnavailableError",
     "OutputValidationError",

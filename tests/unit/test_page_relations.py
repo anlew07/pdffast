@@ -50,10 +50,10 @@ def _evidence(kind: str, *, left: int = 1, right: int = 2) -> PageRelationEviden
     )
 
 
-def test_adjacent_recovered_anchors_create_boundary() -> None:
+def test_adjacent_recovered_anchors_are_boundary_hints() -> None:
     preview = preview_reconciled_structure(_native(None, None, None), (_anchor(2), _anchor(3)))
     decision = decide_adjacent_page_relation(preview, 2, 3)
-    assert decision.decision == "BOUNDARY"
+    assert decision.decision == "INSUFFICIENT"
     assert "recovered-anchor:proposal-p3" in decision.evidence_refs
     assert "proposal-p3" in decision.evidence_refs
     assert "candidate-p3" in decision.evidence_refs
@@ -114,7 +114,10 @@ def test_strong_boundary_and_continuity_returns_conflict() -> None:
     preview = preview_reconciled_structure(_native(None, None), (_anchor(2),))
     decision = decide_adjacent_page_relation(
         preview, 1, 2,
-        corroborating_evidence=(_evidence("CONFIRMED_DOCUMENT_INTERNAL_PAGE_SEQUENCE"),),
+        corroborating_evidence=(
+            _evidence("CONFIRMED_DOCUMENT_INTERNAL_PAGE_SEQUENCE"),
+            _evidence("VERIFIED_DIFFERENT_DOCUMENT_IDENTIFIER"),
+        ),
     )
     assert decision.decision == "CONFLICT"
     assert decision.continuity_evidence and decision.boundary_evidence
@@ -159,7 +162,7 @@ def test_all_page_edges_are_evaluated_without_eof_edge() -> None:
     preview = preview_reconciled_structure(_native(None, None, None), (_anchor(3),))
     decisions = decide_page_relations(preview)
     assert [(item.left_page, item.right_page, item.decision) for item in decisions] == [
-        (1, 2, "INSUFFICIENT"), (2, 3, "BOUNDARY"),
+        (1, 2, "INSUFFICIENT"), (2, 3, "INSUFFICIENT"),
     ]
 
 
@@ -167,3 +170,12 @@ def test_non_adjacent_pages_are_rejected() -> None:
     preview = preview_reconciled_structure(_native(None, None, None), ())
     with pytest.raises(ValueError, match="adjacent"):
         decide_adjacent_page_relation(preview, 1, 3)
+
+
+def test_verified_cross_page_content_can_share_the_next_documents_anchor_page() -> None:
+    preview = preview_reconciled_structure(_native(None, None), (_anchor(2),))
+    decision = decide_adjacent_page_relation(
+        preview, 1, 2, corroborating_evidence=(_evidence("CONFIRMED_CROSS_PAGE_CONTENT"),),
+    )
+    assert decision.decision == "CONTINUITY"
+    assert [item.kind for item in decision.boundary_evidence] == ["RECOVERED_DOCUMENT_ANCHOR"]

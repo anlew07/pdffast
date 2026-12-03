@@ -5,6 +5,12 @@ import argparse, hashlib, json, os, subprocess, sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pdffast.config import validate_max_wall_seconds
+from scripts._acceptance_child import DEFAULT_TIMEOUT_SECONDS, TIMEOUT_EXIT_CODE, run_acceptance_child
+
 def sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as stream:
@@ -35,7 +41,7 @@ def verify(root: Path, hashes: bool = False, preflight: bool = False) -> None:
                 raise RuntimeError(f"Bad model hash: {name}")
     package = subprocess.run(
         [str(python), "-c", "import importlib.metadata as m; print(m.version('indra-ocr'))"],
-        capture_output=True, text=True, check=True
+        capture_output=True, text=True, check=True, timeout=15
     ).stdout.strip()
     if package != record["package_version"]:
         raise RuntimeError(f"Package mismatch: {package} != {record['package_version']}")
@@ -60,8 +66,9 @@ def verify(root: Path, hashes: bool = False, preflight: bool = False) -> None:
             indra.close()
     print(f"PASS: Indra {package}, model revision {record['model_revision_sha']}")
 
-def smoke_pdf(root: Path, pdf: Path) -> Path:
+def smoke_pdf(root: Path, pdf: Path, *, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS) -> Path:
     """Run a real PDF once, keeping full console diagnostics beside its outputs."""
+    validate_max_wall_seconds(timeout_seconds)
     pdf = pdf.expanduser().resolve()
     if not pdf.is_file():
         raise FileNotFoundError(pdf)
@@ -82,21 +89,25 @@ def smoke_pdf(root: Path, pdf: Path) -> Path:
     print(f"Full console log: {log_path}", flush=True)
     try:
         with pending_log.open("x", encoding="utf-8") as log:
-            completed = subprocess.run(
-                command, cwd=root, stdout=log, stderr=subprocess.STDOUT, check=False,
-            )
+            try:
+                returncode = run_acceptance_child(
+                    command, cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=timeout_seconds,
+                )
+            except subprocess.TimeoutExpired:
+                returncode = TIMEOUT_EXIT_CODE
+                log.write(f"验收子进程超过时限：{timeout_seconds} 秒\n")
     finally:
         if pending_log.is_file():
             run_dir.mkdir(exist_ok=True)
             pending_log.rename(log_path)
-    if completed.returncode:
-        print(f"FAIL: PDF smoke exited with code {completed.returncode}", file=sys.stderr)
+    if returncode:
+        print(f"FAIL: PDF smoke exited with code {returncode}", file=sys.stderr)
         # Only the last few diagnostic lines belong on screen; never print huge logs.
         with log_path.open("r", encoding="utf-8", errors="replace") as log:
             from collections import deque
             for line in deque(log, maxlen=25):
                 print(line.rstrip("\n"), file=sys.stderr)
-        raise SystemExit(completed.returncode)
+        raise SystemExit(returncode)
     print("PASS: PDF smoke completed and audit passed.")
     print(f"Markdown: {run_dir / 'result/document.md'}")
     print(f"Canonical JSON: {run_dir / 'result/document.json'}")
@@ -111,11 +122,16 @@ def main():
     ap.add_argument("--hashes", action="store_true")
     ap.add_argument("--preflight", action="store_true")
     ap.add_argument("--smoke-pdf", type=Path)
+    ap.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     args = ap.parse_args()
+    try:
+        validate_max_wall_seconds(args.timeout_seconds)
+    except ValueError as exc:
+        ap.error(str(exc))
     root = args.root.resolve()
     verify(root, args.hashes, args.preflight)
     if args.smoke_pdf:
-        smoke_pdf(root, args.smoke_pdf)
+        smoke_pdf(root, args.smoke_pdf, timeout_seconds=args.timeout_seconds)
 
 if __name__ == "__main__":
     main()

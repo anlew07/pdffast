@@ -204,14 +204,14 @@ def test_input_mutation_during_parse_prevents_final_manifest(tmp_path, monkeypat
     })
     source = tmp_path / "mutable.pdf"
     source.write_bytes(native_pdf())
-    original_run_stage10 = runner.run_stage10
+    original_run_stage10 = runner.assemble_document
 
     def run_stage10_then_mutate(*args, **kwargs):
         result = original_run_stage10(*args, **kwargs)
         source.write_bytes(source.read_bytes() + b"\\nmutated-after-stage10\\n")
         return result
 
-    monkeypatch.setattr(runner, "run_stage10", run_stage10_then_mutate)
+    monkeypatch.setattr(runner, "assemble_document", run_stage10_then_mutate)
     parser = PDFFastParser(project_root=ROOT, provider_profile=PROFILE, output_root=tmp_path)
 
     with pytest.raises(ParseExecutionError, match="input PDF changed"):
@@ -371,6 +371,95 @@ def embedded_parse(tmp_path, monkeypatch):
     ), source, request
 
 
+
+@pytest.mark.parametrize(("output_mode", "fails"), [
+    ("minimal", False), ("diagnostic", False), ("full", False), ("minimal", True),
+])
+def test_embedded_fallback_retains_crops_and_snapshots_according_to_output_mode(
+    embedded_parse, monkeypatch, output_mode, fails,
+):
+    from PIL import Image, ImageDraw
+    from test_fallback_executor import FakeProvider, _canonical
+
+    from pdffast.application import parse_service
+    from pdffast.errors import ProviderExecutionError
+    from pdffast.providers.base import RawProviderResult
+    from pdffast.providers.registry import ProviderRegistry
+
+    parser, source, request = embedded_parse
+    parser.output_mode = output_mode
+    with Image.new("RGB", (160, 240), "white") as image:
+        ImageDraw.Draw(image).text((12, 20), "Scanned page", fill="black")
+        image.save(source, "PDF")
+    request["input"]["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    used_images = []
+
+    class ImageProvider(FakeProvider):
+        def execute(self, task):
+            with Image.open(task.input_image) as image:
+                image.verify()
+            used_images.append(task.input_image)
+            if fails:
+                raise RuntimeError("OCR failed after reading the input image")
+            return RawProviderResult(
+                provider=self.name,
+                task_id=task.task_id,
+                status="SUCCEEDED",
+                payload=_canonical(task.task_id, self.name, "Scanned page recovered"),
+            )
+
+    monkeypatch.setattr(ProviderRegistry, "create", lambda self, name, config: ImageProvider(name, {}))
+    monkeypatch.setattr(parse_service, "normalize_runtime_result", lambda raw, *args, **kwargs: raw.payload)
+
+    if fails:
+        with pytest.raises(ProviderExecutionError):
+            parser.parse_request(source, request)
+        assert used_images and all(image.is_file() for image in used_images)
+        return
+
+    result = parser.parse_request(source, request)
+    assert result.execution_contract["status"] == "SUCCESS"
+    assert "Scanned page recovered" in result.markdown
+    assert len(used_images) == 1
+    run = parser.output_root / request["run_id"]
+    plan = json.loads((run / "09_1_fallback_units/fallback_execution_manifest.json").read_text())
+    assert plan["summary"]["rendered_input_count"] == 1
+    assert Path(plan["tasks"][0]["input_image"]) == used_images[0]
+    for item in result.execution_contract["artifacts"]:
+        assert hashlib.sha256((run / item["path"]).read_bytes()).hexdigest() == item["sha256"]
+    keep_diagnostics = output_mode != "minimal"
+    prediction_entry = next(item for item in result.execution_contract["artifacts"]
+                            if item["name"] == "selected_prediction")
+    prediction = json.loads((run / prediction_entry["path"]).read_bytes())
+    assert prediction["selected_canonical"]["text"]["content"] == "Scanned page recovered"
+    assert ("canonical_prediction" in prediction) is keep_diagnostics
+    accepted_attempt = next(attempt for attempt in prediction["attempts"] if attempt["accepted"])
+    assert ("canonical" in accepted_attempt) is keep_diagnostics
+    assert used_images[0].is_file() is keep_diagnostics
+    assert (run / "06_stage6/normalized_text_flow.json").is_file()
+    assert (run / "05_stage5/result.json").is_file()
+    assert (run / "05_stage5/result.md").is_file() is keep_diagnostics
+    assert (run / "05_stage5/logical_tables.md").is_file() is keep_diagnostics
+    assert (run / "06_stage6/cross_page_paragraphs.json").is_file() is keep_diagnostics
+    document_bytes = (run / result.execution_contract["result"]["document"]).read_bytes()
+    assert json.loads(document_bytes) == result.canonical
+    assert (b"\n  " in document_bytes) is keep_diagnostics
+    assert (run / "06_stage6/readable_final.md").is_file() is keep_diagnostics
+    assert (run / "07_stage7/evidence_manifest.md").is_file() is keep_diagnostics
+    assert (run / "08_stage8/quality_gate.md").is_file() is keep_diagnostics
+    reports = (
+        run / "09_1_fallback_units/fallback_execution_manifest.md",
+        run / "09_2_provider_plan/provider_plan.md",
+        run / "09_6_3_runtime_policy/runtime_escalation_policy.md",
+    )
+    for report in reports:
+        assert report.with_suffix(".json").is_file()
+        assert report.is_file() is keep_diagnostics
+    assert (run / "10_1_canonical/canonical_document.json").is_file() is keep_diagnostics
+    assert (run / "10_2_llm_ready/llm_ready.md").is_file() is keep_diagnostics
+    assert (run / "10_2_1_structure_audit/structure_boundary_audit.json").is_file() is keep_diagnostics
+
+
 def assert_failure(error, request, code, status, stage):
     from jsonschema import Draft202012Validator
 
@@ -390,7 +479,7 @@ def test_embedded_production_preflight_reports_only_safe_details(embedded_parse,
     from pdffast.application import parse_service
 
     parser, source, request = embedded_parse
-    monkeypatch.setattr(parse_service, "preflight_snapshot", lambda *args: {
+    monkeypatch.setattr(parse_service, "preflight_snapshot", lambda *args, **kwargs: {
         "status": "PREFLIGHT_FAILED",
         "error": "/Users/private/token=PRIVATE",
         "provider_runtime": {"indra_local": {"status": "NOT_INSTALLED", "error": "PRIVATE"}},
@@ -407,6 +496,8 @@ def test_embedded_production_preflight_reports_only_safe_details(embedded_parse,
 
 @pytest.mark.parametrize("failure", ["initialize", "execute", "cleanup"])
 def test_embedded_provider_failure_retains_runtime_evidence(embedded_parse, monkeypatch, failure):
+    from contextlib import nullcontext
+
     from test_fallback_executor import FakeProvider, _task
 
     from pdffast import ParseExecutionError
@@ -425,6 +516,7 @@ def test_embedded_provider_failure_retains_runtime_evidence(embedded_parse, monk
         return plan
 
     monkeypatch.setattr(runner, "create_provider_execution_plan", plan_with_failure)
+    monkeypatch.setattr(runner, "open_task_input_renderer", lambda *args, **kwargs: nullcontext(lambda task_id: None))
 
     class FailingProvider(FakeProvider):
         def initialize(self):
@@ -528,7 +620,7 @@ def test_embedded_publication_requires_usable_output_and_renderer_validation(
         **metadata,
     }
     create_plan = runner.create_provider_execution_plan
-    run_stage10 = runner.run_stage10
+    run_stage10 = runner.assemble_document
     render = runner.build_rendered_document
     if not terminal:
         capability["tasks"] = []
@@ -554,8 +646,11 @@ def test_embedded_publication_requires_usable_output_and_renderer_validation(
 
     if not render_pass:
         monkeypatch.setattr(runner, "build_rendered_document", renderer_with_invalid_report)
+    from contextlib import nullcontext
+
     monkeypatch.setattr(runner, "create_provider_execution_plan", terminal_plan)
-    monkeypatch.setattr(runner, "run_stage10", render_fixture)
+    monkeypatch.setattr(runner, "open_task_input_renderer", lambda *args, **kwargs: nullcontext(lambda task_id: None))
+    monkeypatch.setattr(runner, "assemble_document", render_fixture)
     monkeypatch.setattr(runner, "resolve_document_units_from_artifacts", lambda *a, **kw: ((), ()))
     monkeypatch.setattr(ProviderRegistry, "create", lambda self, name, config: FakeProvider(
         name, {task_id: RuntimeError("fixture provider could not recover the region")},
@@ -587,3 +682,29 @@ def test_embedded_facade_config_failure_preserves_run_id(embedded_parse):
     assert_failure(
         exc.value, request, "INVALID_CONFIGURATION_OR_REQUEST", "BLOCKED", "request_validation",
     )
+
+
+def test_manifest_publication_checks_budget_after_flush(tmp_path, monkeypatch):
+    from pdffast.application import parser_provenance
+
+    target = tmp_path / "manifest.json"
+    target.write_text('{"status":"PREVIOUS"}', encoding="utf-8")
+    flushed = False
+    fsync = parser_provenance.os.fsync
+
+    def finish_after_deadline(fd):
+        nonlocal flushed
+        fsync(fd)
+        flushed = True
+
+    def check_budget():
+        assert flushed
+        raise TimeoutError("budget expired while writing manifest")
+
+    monkeypatch.setattr(parser_provenance.os, "fsync", finish_after_deadline)
+    with pytest.raises(TimeoutError, match="budget expired"):
+        parser_provenance.publish_manifest(
+            target, {"status": "SUCCESS"}, before_publish=check_budget,
+        )
+    assert json.loads(target.read_bytes()) == {"status": "PREVIOUS"}
+    assert list(tmp_path.iterdir()) == [target]

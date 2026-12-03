@@ -9,7 +9,7 @@ Worker 长期存活，模型只在首次需要时加载，复用后续任务。
 在 pdffast-v3 根目录：
 
 ```bash
-bash scripts/install_indra_runtime.sh
+INDRA_MODEL_REVISION="填入已批准的40位模型提交SHA" bash scripts/install_indra_runtime.sh
 .venv/bin/python scripts/verify_indra_runtime.py --hashes --preflight
 ```
 
@@ -18,9 +18,7 @@ bash scripts/install_indra_runtime.sh
 模型的不可变 revision SHA 和文件 SHA-256 写入
 `runtimes/indra/install_manifest.json`，完整依赖快照写入
 `runtimes/indra/requirements.lock`。
-若用于 JudgeAI 部署，应设置 `INDRA_MODEL_REVISION=<批准的 SHA>`。
-默认从 main 解析并记录实际 commit SHA；这**不意味着**不同时间安装会得到同一模型。
-升级时保存原 manifest/lock 并进行 PDF 回归，旧环境可按记录回滚。
+安装前指定 `INDRA_MODEL_REVISION` 为已批准的 40 位提交 SHA。脚本在独立目录下载并校验文件，再切换模型目录和安装记录。升级后应重新冻结资产清单并进行 PDF 回归。
 
 ## 使用三模型（显式开启）
 

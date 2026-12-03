@@ -12,7 +12,7 @@
 
 ## 1. 生产 Profile 切换
 
-示例：`configs/profiles/production.candidate.json`。这是 **未经 Benchmark 证明的示例组合**，不要当成最佳模型推荐。内容示意：
+示例：`configs/profiles/examples/production.candidate.json`。这是 **未经 Benchmark 证明的示例组合**，不要当成最佳模型推荐。内容示意：
 
 ```json
 {
@@ -31,11 +31,11 @@
 ```bash
 uv run python scripts/run_pipeline.py /private/input.pdf \
   --project-root . \
-  --provider-profile configs/profiles/production.candidate.json \
+  --provider-profile configs/profiles/examples/production.candidate.json \
   --output-root /private/ab_runs
 ```
 
-`PDFFastParser(provider_profile=Path("configs/profiles/production.candidate.json"))` 也可直接使用。若生产配置本身另有 `provider_chain_overrides`，应只保留一种配置来源，避免冲突。
+`PDFFastParser(provider_profile=Path("configs/profiles/examples/production.candidate.json"))` 也可直接使用。若生产配置本身另有 `provider_chain_overrides`，应只保留一种配置来源，避免冲突。
 
 Profile 加载时检查四个 Capability Route 均有非空候选链、引用的 Provider 都在启用列表里、启用列表没有闲置模型。会复制配置并在本次解析中禁用其他 Provider；不会改写 `providers.json`。闭包检查和最终接受规则仍由原有执行器处理。
 
@@ -57,19 +57,19 @@ uv run python -m tools.provider_benchmark.prepare \
 
 产生 `manifest.jsonl`、一张 PNG 和一个仅含光栅图片的单页 PDF。这里的 PDF 仅用于**视觉输入的 Provider 横向比较**，与原始矢量 PDF 的 Native-first 全链路测试是两件事。预览 JPG 不可当作正式 OCR 输入。
 
-先检查任务、输入和模型目录，不加载模型：
+先预演任务分配并检查输入文件：
 
 ```bash
 uv run python -m tools.provider_benchmark.run \
   --manifest /private/provider_bench/inputs/manifest.jsonl \
   --project-root . \
   --providers rapidocr_ch_light paddleocr_v5_mobile mineru_local marker_local docling_local paddleocr_vl_16 \
-  --allow-unapproved --out /private/provider_bench/run_001 --dry-run
+  --allow-unapproved --out /private/provider_bench/plan_001 --dry-run
 ```
 
-确认模型环境已安装并就绪后，移除 `--dry-run` 运行。当前仓库配置中 MinerU/Marker `benchmark_enabled=false`，因此评测时要么使用已审批的独立评测配置，要么**明确**增加 `--allow-unapproved`。此参数只允许本次 Benchmark 测试，不会将其设为生产启用。
+确认模型环境已安装并就绪后，移除 `--dry-run`，将 `--out` 改为新的 `/private/provider_bench/run_001`。每次预演和评测使用各自的新目录。当前仓库配置中 MinerU/Marker `benchmark_enabled=false`，可以使用独立评测配置，或用 `--allow-unapproved` 在本轮评测中启用。
 
-`run_001/predictions.jsonl` 按页记录状态、文本、推理耗时；`run_001/raw/<provider>/<page>/` 存放原始输出与 Canonical 标准化结果；`run_manifest.json` 保存数量及状态。预检失败、缺图、异常不会伪造成成功。
+`predictions.jsonl` 按页保存状态、文本、推理耗时、失败原因和结构可用性。`run_manifest.json` 保存整轮状态与实际输入指纹。整轮没有成功预测时，命令退出码为 `1`。部分任务失败时，状态为 `PARTIAL`，已完成的预测仍可使用。默认在每页处理完成后清理调试文件。加 `--keep-artifacts` 时，原始文件和完整 Canonical 结果保存在 `raw/`。
 
 ### 质量评分
 
@@ -167,7 +167,7 @@ open outputs/provider_benchmark/compare_7providers_v1/page_compare.html
 | `overview.md` | 七模型整体表现、同页 27 行简表 |
 | `report_manifest.json` | 数据集指纹、预测文件来源、环境信息及统计 |
 
-校验：如 run_manifest 中数据集指纹与本次 manifest 不匹配，或出现同页同 Provider 重复记录，报告会拒绝合并；缺失预测会明确标记 `MISSING`，成功但空输出会显示 `EMPTY_TEXT`。CSV 对可能执行为公式的文本做防护，HTML 转义原始 OCR 文本。
+报告会核对数据集清单和实际 PNG、PDF 的指纹，并拒绝重复预测。旧运行仅能核对已有的指纹。缺失预测标记为 `MISSING`，成功但空输出标记为 `EMPTY_TEXT`。CSV 对可能执行为公式的文本做防护，HTML 转义原始 OCR 文本。
 
 注意：Markdown/CSV 中没有 CER 或准确率；Canonical 的 `AVAILABLE` 只代表模型提供了该通道，并不能证明表格、公式或阅读顺序正确。所有 OCR 原文属于私有业务数据，报告仅在本机保存，**不要提交 GitHub**。HTML 使用本地图片文件相对路径，因此需要保留 `assets/` 目录。
 

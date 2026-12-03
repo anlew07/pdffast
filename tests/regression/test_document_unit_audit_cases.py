@@ -16,10 +16,12 @@ from pdffast.render.llm_ready import build_rendered_document
 pytestmark = pytest.mark.regression
 
 @pytest.mark.parametrize("case,pages,statuses", [
-    ("003", [27, 29, 30, 36, 66], ["PARTIAL", "RESOLVED", "PARTIAL", "PARTIAL", "RESOLVED"]),
+    ("003", [27, 29, 30, 36, 66], ["PARTIAL"] * 5),
     ("004", [83, 108], ["PARTIAL", "PARTIAL"]),
 ])
-def test_existing_case_document_units_pass_semantic_audit(case: str, pages: list[int], statuses: list[str]) -> None:
+def test_existing_case_document_units_pass_semantic_audit(
+    case: str, pages: list[int], statuses: list[str], canonical_content_snapshot,
+) -> None:
     raw_root = os.environ.get("PDFFAST_REGRESSION_ARTIFACTS_ROOT")
     if not raw_root:
         pytest.skip("PDFFAST_REGRESSION_ARTIFACTS_ROOT is required for artifact-backed regression")
@@ -66,5 +68,4 @@ def test_existing_case_document_units_pass_semantic_audit(case: str, pages: list
                               changed_table, table_manifest, markdown=table_markdown)
         assert altered_table["status"] == "FAIL"
     historical = json.loads(old.read_text())
-    for key in ("sections", "pages", "records", "fallback_overlays"):
-        assert canonical[key] == historical[key]
+    assert canonical_content_snapshot(canonical) == canonical_content_snapshot(historical)

@@ -51,18 +51,23 @@ def test_dataset_fingerprint_guard(tmp_path):
 
 def test_prediction_export_and_missing_pages(tmp_path):
     manifest, annotations, _ = sample(tmp_path)
-    prepare_gt(manifest=manifest, annotations=annotations, out=tmp_path / "gt")
+    gt = prepare_gt(manifest=manifest, annotations=annotations, out=tmp_path / "gt")
     predictions = tmp_path / "predictions.jsonl"
     write_jsonl(predictions, [
         {"page_id": "omnidocbench_00000", "provider": "rapidocr", "status": "SUCCESS", "text": "你好"},
         {"page_id": "omnidocbench_00002", "provider": "rapidocr", "status": "FAILED"},
         {"page_id": "omnidocbench_00000", "provider": "docling", "status": "SUCCESS", "text": "# 你好"},
     ])
+    (predictions.parent / "run_manifest.json").write_text(
+        json.dumps({"dataset_fingerprint_sha256": gt["dataset_fingerprint_sha256"]}),
+    )
     info = export_predictions(mapping_path=tmp_path / "gt/mapping.jsonl",
                               prediction_files=[predictions], out=tmp_path / "preds")
-    assert info["providers"]["rapidocr"]["markdown_files"] == 1
+    assert info["providers"]["rapidocr"]["markdown_files"] == 2
+    assert info["providers"]["rapidocr"]["nonempty_markdown_files"] == 1
     assert (tmp_path / "preds/rapidocr/alpha.md").read_text() == "你好"
-    assert not (tmp_path / "preds/rapidocr/beta.md").exists()
+    assert (tmp_path / "preds/rapidocr/beta.md").read_text() == ""
+    assert (tmp_path / "preds/docling/beta.md").read_text() == ""
     assert info["providers"]["docling"]["statuses"]["MISSING"] == 1
     with pytest.raises(ValueError, match="not empty"):
         export_predictions(mapping_path=tmp_path / "gt/mapping.jsonl",
@@ -76,3 +81,21 @@ def test_image_name_mismatch_is_rejected(tmp_path):
     write_jsonl(manifest, rows)
     with pytest.raises(ValueError, match="source image mismatch"):
         prepare_gt(manifest=manifest, annotations=annotations, out=tmp_path / "gt")
+
+
+def test_two_step_export_rejects_mismatched_run(tmp_path):
+    manifest, annotations, _ = sample(tmp_path)
+    prepare_gt(manifest=manifest, annotations=annotations, out=tmp_path / "gt")
+    predictions = tmp_path / "run/predictions.jsonl"
+    write_jsonl(predictions, [
+        {"page_id": "omnidocbench_00000", "provider": "rapidocr", "status": "SUCCESS", "text": "文本"},
+    ])
+    (predictions.parent / "run_manifest.json").write_text(
+        json.dumps({"dataset_fingerprint_sha256": "wrong"}),
+    )
+    out = tmp_path / "preds"
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        export_predictions(
+            mapping_path=tmp_path / "gt/mapping.jsonl", prediction_files=[predictions], out=out,
+        )
+    assert not out.exists()

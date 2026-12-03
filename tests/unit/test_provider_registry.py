@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -78,29 +79,49 @@ def test_registry_declares_only_approved_lazy_adapter_kinds() -> None:
 def test_registry_creates_injected_provider_without_optional_imports() -> None:
     from pdffast.providers.registry import ProviderRegistry
 
-    sentinel = object()
-    registry = ProviderRegistry(
-        factories={"rapidocr": lambda name, config: (sentinel, name, config)}
-    )
+    def factory(name, config):
+        return SimpleNamespace(
+            name=name,
+            config=config,
+            preflight=lambda: None,
+            initialize=lambda: None,
+            execute=lambda task: None,
+            close=lambda: None,
+        )
 
-    assert registry.create(
-        "rapidocr_ch_light",
-        {
-            "runtime_enabled": True,
-            "benchmark_enabled": True,
-            "kind": "rapidocr",
-            "params": {"lang": "ch"},
-        },
-    ) == (
-        sentinel,
-        "rapidocr_ch_light",
-        {
-            "runtime_enabled": True,
-            "benchmark_enabled": True,
-            "kind": "rapidocr",
-            "params": {"lang": "ch"},
-        },
-    )
+    registry = ProviderRegistry(factories={"rapidocr": factory})
+    config = {
+        "runtime_enabled": True,
+        "benchmark_enabled": True,
+        "kind": "rapidocr",
+        "params": {"lang": "ch"},
+    }
+    provider = registry.create("rapidocr_ch_light", config)
+    assert provider.name == "rapidocr_ch_light"
+    assert provider.config == config
+
+
+@pytest.mark.parametrize("field", ["name", "preflight", "initialize", "execute", "close"])
+def test_registry_rejects_malformed_factory_result(field) -> None:
+    from pdffast.providers.registry import ProviderConfigurationError, ProviderRegistry
+
+    def factory(name, config):
+        provider = SimpleNamespace(
+            name=name,
+            preflight=lambda: None,
+            initialize=lambda: None,
+            execute=lambda task: None,
+            close=lambda: None,
+        )
+        setattr(provider, field, "bad")
+        return provider
+
+    registry = ProviderRegistry(factories={"rapidocr": factory})
+
+    with pytest.raises(ProviderConfigurationError, match=field):
+        registry.create(
+            "rapidocr_ch_light", {"runtime_enabled": True, "kind": "rapidocr"}
+        )
 
 
 def test_registry_rejects_disabled_provider() -> None:

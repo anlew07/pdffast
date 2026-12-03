@@ -40,10 +40,11 @@ def test_case003_adjacent_page_decisions_do_not_assign_ownership() -> None:
     by_edge = {(item.left_page, item.right_page): item for item in decisions}
 
     assert len(decisions) == 65
-    assert Counter(item.decision for item in decisions) == {
-        "BOUNDARY": 5, "INSUFFICIENT": 60,
-    }
-    assert {edge for edge, item in by_edge.items() if item.decision == "BOUNDARY"} == {
+    assert Counter(item.decision for item in decisions) == {"INSUFFICIENT": 65}
+    assert {
+        edge for edge, item in by_edge.items()
+        if any(evidence.kind == "RECOVERED_DOCUMENT_ANCHOR" for evidence in item.boundary_evidence)
+    } == {
         (26, 27), (28, 29), (29, 30), (35, 36), (65, 66),
     }
     assert by_edge[27, 28].decision == "INSUFFICIENT"

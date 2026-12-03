@@ -1,4 +1,4 @@
-"""Production preflight without parsing a PDF, initializing models or downloading."""
+"""检查生产环境就绪状态，无需解析 PDF、初始化模型或下载。"""
 
 from __future__ import annotations
 
@@ -13,13 +13,16 @@ import sys
 from collections.abc import Mapping
 from importlib import metadata
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from pdffast.config import ParserConfig
-from pdffast.errors import ConfigurationError
-from pdffast.providers.profiles import decode_config_json
-from pdffast.providers.workers import worker_environment
-from pdffast.providers.base import asset_stat_identity
+from pdffast.errors import ConfigurationError, ExecutionTimeoutError
+from pdffast.providers.runtime.assets import RuntimeIdentityError
+from pdffast.providers.runtime.assets import load_model_asset_manifest as _load_asset_manifest
+from pdffast.providers.runtime.profiles import decode_config_json
+from pdffast.providers.runtime.workers import worker_environment
+from pdffast.runtime import check_execution_budget
 
 from .production_identity import SCHEMA_VERSION, build_identity, digest, fingerprint
 from .production_profile import ProductionProfile, load_production_profile
@@ -30,10 +33,6 @@ print(json.dumps([platform.python_version(), sorted(
     (d.metadata['Name'].lower(), d.version) for d in m.distributions() if d.metadata['Name']
 )]))
 """
-
-
-class RuntimeIdentityError(ValueError):
-    """Required model identity is missing or inconsistent with the runtime."""
 
 
 def _installed_module_versions(distributions: dict[str, str]) -> dict[str, str]:
@@ -52,16 +51,18 @@ def _installed_module_versions(distributions: dict[str, str]) -> dict[str, str]:
 
 
 def _packages(
-    python: str | None, *, environment: Mapping[str, str],
+    python: str | None, *, environment: Mapping[str, str], deadline: float | None = None,
 ) -> tuple[str, dict[str, str]]:
     if python is None:
         return sys.version.split()[0], {
             d.metadata["Name"].lower(): d.version for d in metadata.distributions()
             if d.metadata["Name"]
         }
+    check_execution_budget(deadline, stage="production_preflight")
+    timeout = 15 if deadline is None else min(15, max(0, deadline - monotonic()))
     probe = subprocess.run(
         [python, "-I", "-B", "-c", ENV_PROBE],
-        check=True, capture_output=True, text=True, timeout=15, env=environment,
+        check=True, capture_output=True, text=True, timeout=timeout, env=environment,
     )
     version, distributions = json.loads(probe.stdout)
     return version, dict(distributions)
@@ -87,76 +88,6 @@ def _resolve_paths(snapshot: ProductionProfile, config: dict[str, Any]) -> None:
             key: string.Template(value).safe_substitute(snapshot.environment)
             for key, value in config["env"].items()
         }
-
-
-def _sha256_file(path: Path) -> str:
-    from hashlib import sha256
-
-    value = sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            value.update(chunk)
-    return value.hexdigest()
-
-
-def _load_asset_manifest(
-    config: dict[str, Any],
-    *,
-    provider: str,
-    revision: str,
-    root: Path,
-    relative_files: list[str],
-    verify_hashes: bool,
-    tools_config_sha256: str | None = None,
-) -> dict[str, Any]:
-    raw_path = config.get("model_asset_manifest")
-    if not isinstance(raw_path, str) or not Path(raw_path).is_absolute():
-        raise RuntimeIdentityError(f"{provider} requires an absolute frozen model asset manifest")
-    manifest_path = Path(raw_path)
-    raw = manifest_path.read_bytes()
-    if manifest_path.stat().st_mode & 0o222:
-        raise RuntimeIdentityError(f"{provider} model asset manifest must be read-only")
-    data = decode_config_json(raw)
-    if (
-        data.get("schema_version") != "1.0"
-        or data.get("provider") != provider
-        or data.get("revision") != revision
-        or data.get("tools_config_sha256") != tools_config_sha256
-    ):
-        raise RuntimeIdentityError(f"{provider} frozen model asset manifest identity mismatch")
-    files = data.get("files")
-    expected_names = set(relative_files)
-    if not isinstance(files, dict) or set(files) != expected_names:
-        raise RuntimeIdentityError(f"{provider} frozen model asset manifest file set mismatch")
-    hashes: dict[str, str] = {}
-    stat_snapshot: dict[str, dict[str, int]] = {}
-    for name in sorted(expected_names):
-        relative = Path(name)
-        if relative.is_absolute() or ".." in relative.parts or not name:
-            raise RuntimeIdentityError(f"{provider} model asset path is invalid: {name!r}")
-        record = files[name]
-        if not isinstance(record, dict):
-            raise RuntimeIdentityError(f"{provider} model asset record is invalid: {name}")
-        expected_sha = record.get("sha256")
-        expected_stat = record.get("stat")
-        if (
-            not isinstance(expected_sha, str)
-            or not re.fullmatch(r"[0-9a-f]{64}", expected_sha)
-            or not isinstance(expected_stat, dict)
-        ):
-            raise RuntimeIdentityError(f"{provider} model asset digest or stat is invalid: {name}")
-        artifact = root / relative
-        actual_stat = asset_stat_identity(artifact)
-        if actual_stat != expected_stat:
-            raise RuntimeIdentityError(f"{provider} model asset changed since freeze: {name}")
-        if verify_hashes and _sha256_file(artifact) != expected_sha:
-            raise RuntimeIdentityError(f"{provider} model asset SHA-256 mismatch: {name}")
-        hashes[name] = expected_sha
-        stat_snapshot[str(artifact.resolve())] = actual_stat
-    stat_snapshot[str(manifest_path.resolve())] = asset_stat_identity(manifest_path)
-    config["_pdffast_asset_stat_snapshot"] = stat_snapshot
-    config["_pdffast_asset_manifest_sha256"] = digest(raw)
-    return {"asset_manifest_sha256": digest(raw), "asset_files_sha256": hashes}
 
 
 def _indra(
@@ -277,10 +208,11 @@ def _mineru(
 
 
 def inspect_runtime(
-    snapshot: ProductionProfile, *, probe: bool, verify_assets: bool = False,
+    snapshot: ProductionProfile, *, probe: bool, verify_assets: bool = False, deadline: float | None = None,
 ) -> dict[str, Any]:
     runtimes = {}
     for name in snapshot.allowed:
+        check_execution_budget(deadline, stage="production_preflight")
         report: dict[str, Any] = {"status": "CHECK_ERROR", "dependency_probe": "NOT_RUN"}
         runtimes[name] = report
         try:
@@ -295,12 +227,12 @@ def inspect_runtime(
                 if not os.access(interpreter, os.X_OK):
                     raise FileNotFoundError("isolated Python executable is missing or not executable")
             elif interpreter is not None:
-                raise RuntimeIdentityError("in-process adapters cannot select a separate Python executable")
+                raise RuntimeIdentityError("this adapter must use the Core Python environment")
             if runtime is not None:
                 prepared["locked_runtime"] = True
             environment = worker_environment(snapshot.environment)
             environment.update(prepared.get("env", {}))
-            version, packages = _packages(interpreter, environment=environment)
+            version, packages = _packages(interpreter, environment=environment, deadline=deadline)
             if prepared["kind"] == "indra_worker":
                 if "indra-ocr" not in packages:
                     raise FileNotFoundError("indra-ocr is missing")
@@ -340,14 +272,18 @@ def inspect_runtime(
             report.update(status="IDENTITY_UNVERIFIED", error=str(exc))
         except (KeyError, OSError, TypeError, ValueError) as exc:
             report.update(status="MISCONFIGURED", error=str(exc))
+        except ExecutionTimeoutError:
+            raise
         except (RuntimeError, subprocess.SubprocessError) as exc:
+            check_execution_budget(deadline, stage="production_preflight")
             report.update(status="CHECK_ERROR", error=type(exc).__name__)
+    check_execution_budget(deadline, stage="production_preflight")
     return runtimes
 
 
 def preflight_snapshot(
     snapshot: ProductionProfile, config: ParserConfig, *,
-    probe: bool = False, verify_assets: bool = False,
+    probe: bool = False, verify_assets: bool = False, deadline: float | None = None,
 ) -> dict[str, Any]:
     runtimes = {}
     try:
@@ -355,7 +291,7 @@ def preflight_snapshot(
             "pdfplumber": "pdfplumber", "pypdfium2": "pypdfium2",
             "pdfminer.six": "pdfminer", "pillow": "PIL",
         })
-        runtimes = inspect_runtime(snapshot, probe=probe, verify_assets=verify_assets)
+        runtimes = inspect_runtime(snapshot, probe=probe, verify_assets=verify_assets, deadline=deadline)
         report = build_identity(snapshot, config, runtimes, core_dependencies)
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
         return {
@@ -380,7 +316,7 @@ def preflight_production_profile(
     probe: bool = False,
     verify_assets: bool = False,
 ) -> dict[str, Any]:
-    """Return a JSON-compatible V1 report for the same inputs accepted by Core."""
+    """接受与 Core 相同的输入，返回兼容 JSON 的 V1 报告。"""
     try:
         if config is not None and (project_root is not None or provider_profile is not None):
             raise ConfigurationError("config cannot be combined with preflight facade options")

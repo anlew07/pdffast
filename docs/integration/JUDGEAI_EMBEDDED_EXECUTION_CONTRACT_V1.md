@@ -1,6 +1,6 @@
 # JudgeAI Embedded Execution Contract V1
 
-本文件定义 JudgeAI 调用本地 PDFFast、接收回执和验证交付物的接口。Embedded V1 自 [PR #9 合并提交](https://github.com/anlew07/pdffast/commit/1bc1b9149718d23497845a61ade914f9a333da2e) 起可在 PDFFast `main` 使用。发布前的实测记录见 [B06-A5](../../B06-A5_REAL_PDF_ACCEPTANCE.md)。
+本文件定义 JudgeAI 调用本地 PDFFast、接收回执和验证交付物的接口。Embedded V1 自 [PR #9 合并提交](https://github.com/anlew07/pdffast/commit/1bc1b9149718d23497845a61ade914f9a333da2e) 起可在 PDFFast `main` 使用。发布前的实测记录见 [B06-A5](../reviews/B06-A5_REAL_PDF_ACCEPTANCE.md)。
 
 ## 部署前置条件
 
@@ -36,9 +36,22 @@ JudgeAI 在提交前计算原始 PDF 的 SHA-256 并分配一次性 `run_id`。�
 
 `run_id` 长度为 1 至 128 字符，首字符为 ASCII 字母、数字或下划线，后续可使用 ASCII 字母、数字、下划线、短横线和点。V1 的 options 为空对象。
 
-从 PDFFast checkout 根目录运行。下例的变量来自 JudgeAI 已准备的任务、私有输出根目录和提交前的 PDF 摘要。
+从 PDFFast checkout 根目录运行。从 JudgeAI 调用时，PDF 路径、输出目录、运行标识和预期摘要由业务任务提供。部署预检通过后，也可以在终端手动验证：
 
 ```bash
+pdf=./document.pdf
+output_root=$(mktemp -d)
+run_id=$(.venv/bin/python -c 'from uuid import uuid4; print(uuid4().hex)')
+expected_sha256=$(.venv/bin/python - "$pdf" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+with Path(sys.argv[1]).open("rb") as stream:
+    print(hashlib.file_digest(stream, "sha256").hexdigest())
+PY
+)
+
 .venv/bin/python -m scripts.run_pipeline "$pdf" \
   --project-root "$PWD" \
   --provider-profile "$PWD/configs/profiles/production.indra-triple.json" \

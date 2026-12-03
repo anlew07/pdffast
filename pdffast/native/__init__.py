@@ -1,2 +1,2 @@
-"""Native PDF evidence extraction and text-flow recovery."""
+"""PDF 原生证据提取与文本流恢复。"""
 

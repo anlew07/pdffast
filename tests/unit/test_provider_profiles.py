@@ -158,3 +158,73 @@ def test_facade_profile_cannot_be_silently_ignored(tmp_path):
     )
     with pytest.raises(ConfigurationError, match="provider_profile"):
         parser.parse(tmp_path / "absent.pdf")
+
+
+@pytest.mark.parametrize("filename", ["production.candidate.json", "production.quality.json"])
+def test_example_profiles_have_one_file_and_legacy_parse_path_still_works(filename):
+    from pathlib import Path
+
+    from pdffast import ParserConfig
+    from pdffast.application.production_profile import load_production_profile
+
+    root = Path(__file__).resolve().parents[2]
+    legacy = Path("configs/profiles") / filename
+    example = legacy.parent / "examples" / filename
+    assert not (root / legacy).exists()
+    current = load_production_profile(ParserConfig(project_root=root, provider_profile=example))
+    compatible = load_production_profile(ParserConfig(project_root=root, provider_profile=legacy))
+    assert current.profile_path == compatible.profile_path == root / example
+    assert current.profile_bytes == compatible.profile_bytes
+    assert current.chains == compatible.chains
+    assert load_provider_profile(root / legacy) == load_provider_profile(root / example)
+
+
+@pytest.mark.parametrize("raw, error", [
+    ('{"providers":{},"providers":{}}', "duplicate config JSON key"),
+    ('{"providers":{"ocr":{"confidence":1e999}}}', "invalid JSON number"),
+    ('{"providers":[]}', "providers.*object"),
+])
+def test_ordinary_parse_rejects_ambiguous_provider_configuration(tmp_path, monkeypatch, raw, error):
+    from pdffast import ConfigurationError, PDFFastParser
+
+    root = tmp_path / "project"
+    configs = root / "configs"
+    configs.mkdir(parents=True)
+    (configs / "providers.json").write_text(raw, encoding="utf-8")
+    monkeypatch.setattr("pdffast.application.parse_service.run_core_pipeline",
+                        lambda *args, **kwargs: pytest.fail("无效配置进入了解析流水线"))
+    with pytest.raises(ConfigurationError, match=error):
+        PDFFastParser(project_root=root, output_root=tmp_path / "runs").parse(tmp_path / "input.pdf")
+
+
+def test_task_markdown_reports_effective_provider_chains():
+    from pdffast.fallback.policy import make_markdown
+
+    report = {"version": "test", "summary": {
+        "task_count": 2, "route_counts": {"PAGE_DOCUMENT_OCR": 2},
+        "policy_class_counts": {}, "first_provider_counts": {"indra_local": 2},
+        "terminal_fallback_counts": {}, "unresolved_structure_task_count": 0,
+    }, "tasks": [
+        {"capability_route": "PAGE_DOCUMENT_OCR", "provider_chain": [
+            {"provider": "indra_local"}, {"provider": "rapidocr_ch_light"},
+        ]},
+    ] * 2}
+    markdown = make_markdown(report)
+    assert "| PAGE_DOCUMENT_OCR | indra_local → rapidocr_ch_light | 2 |" in markdown
+    assert "paddleocr_vl_16" not in markdown
+
+
+def test_locked_profile_rejects_ocr_only_adapter_for_layout(tmp_path):
+    from pathlib import Path
+
+    from pdffast import ConfigurationError, ParserConfig
+    from pdffast.application.production_profile import load_production_profile
+
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({
+        "schema_version": "1.0", "name": "rapidocr-only", "enabled_providers": ["rapidocr_ch_light"],
+        "chains": {route: ["rapidocr_ch_light"] for route in REQUIRED_ROUTES},
+    }))
+    root = Path(__file__).resolve().parents[2]
+    with pytest.raises(ConfigurationError, match="PAGE_DOCUMENT_LAYOUT_PARSE.*rapidocr_ch_light"):
+        load_production_profile(ParserConfig(project_root=root, provider_profile=profile))

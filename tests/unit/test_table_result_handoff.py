@@ -33,7 +33,7 @@ def test_table_result_passes_directly_to_text_flow_without_stage5_read(
         assert structure is page_structure
         return {"noise": True}
 
-    monkeypatch.setattr(text_flow, "build_result", build_result)
+    monkeypatch.setattr(text_flow, "build_noise_result", build_result)
     monkeypatch.setattr(text_flow, "build_reading_order_result", lambda *args: {"reading": True})
     monkeypatch.setattr(text_flow, "build_paragraph_result", lambda *args: {"paragraphs": True})
     monkeypatch.setattr(text_flow, "build_cross_page_paragraph_result", lambda *args: {"cross_page": True})
@@ -43,7 +43,7 @@ def test_table_result_passes_directly_to_text_flow_without_stage5_read(
         seen.append(stage5)
         return {**flow, "table_page_count": len(stage5["pages"])}
 
-    monkeypatch.setattr(text_flow, "stage66_finalize_native_flow", finalize)
+    monkeypatch.setattr(text_flow, "finalize_native_flow", finalize)
     flow = text_flow.create_text_flow_result(
         snapshot_path=tmp_path / "snapshot.jsonl",
         structure_path=tmp_path / "structure.json",
@@ -184,9 +184,9 @@ def test_runner_hands_same_table_result_to_text_flow_and_evidence(
 
     monkeypatch.setattr(runner, "run_table_recovery", write_table)
     monkeypatch.setattr(runner, "create_text_flow_result", make_flow)
-    monkeypatch.setattr(runner, "write_text_flow_result", lambda *args: None)
+    monkeypatch.setattr(runner, "write_text_flow_result", lambda *args, **kwargs: None)
     monkeypatch.setattr(runner, "create_evidence_report", make_evidence)
-    monkeypatch.setattr(runner, "write_evidence_report", lambda *args: None)
+    monkeypatch.setattr(runner, "write_evidence_report", lambda *args, **kwargs: None)
     monkeypatch.setattr(runner, "evaluate_evidence_report", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("stop after evidence")))
 
     with pytest.raises(ParseExecutionError, match="stop after evidence"):

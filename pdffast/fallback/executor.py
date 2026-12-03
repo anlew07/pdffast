@@ -3,24 +3,30 @@ from __future__ import annotations
 import json
 import logging
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from time import monotonic
+from typing import Any, Callable, Iterator
 
+from pdffast.errors import ExecutionTimeoutError
 from pdffast.fallback.policy import ProviderExecutionPlan
 from pdffast.providers.base import (
     Provider, ProviderAssetIntegrityError, ProviderTask, RawProviderResult,
 )
-from pdffast.providers.registry import (
+from pdffast.providers.normalizers.supplemental import supplemental_diagnostics
+from pdffast.providers.runtime.registry import (
     ProviderClosureError,
     validate_runtime_provider_closure,
 )
-from pdffast.providers.supplemental import supplemental_diagnostics
-from pdffast.providers.workers import WorkerShutdownError
-from pdffast.runtime import check_parse_cancelled, current_observation
+from pdffast.providers.runtime.workers import WorkerShutdownError
+from pdffast.runtime import check_execution_budget, current_observation
 
 SUCCESS_STATUSES = {"SUCCESS", "SUCCESS_WITH_WARNINGS"}
+_NON_RECOVERABLE_ERRORS = (
+    ProviderClosureError, ProviderAssetIntegrityError, WorkerShutdownError, ExecutionTimeoutError,
+)
 
 
 @dataclass(frozen=True)
@@ -51,6 +57,20 @@ def _channel_has_items(canonical: dict[str, Any], channel: str) -> bool:
     )
 
 
+def _failed_prediction(task_id: str, provider: str, error: str) -> dict[str, Any]:
+    return {
+        "task_id": task_id,
+        "provider": {"name": provider},
+        "status": "FAILED",
+        "text": {"availability": "NOT_EMITTED", "content": ""},
+        "tables": {"availability": "NOT_EMITTED", "items": []},
+        "formulas": {"availability": "NOT_EMITTED", "items": []},
+        "reading_blocks": {"availability": "NOT_EMITTED", "items": []},
+        "relations": {"availability": "NOT_EMITTED", "items": []},
+        "exception": error,
+    }
+
+
 def _evaluate(canonical: dict[str, Any], task: dict[str, Any]) -> tuple[bool, list[str]]:
     reasons: list[str] = []
     if str(canonical.get("status") or "") not in SUCCESS_STATUSES:
@@ -79,12 +99,34 @@ def _evaluate(canonical: dict[str, Any], task: dict[str, Any]) -> tuple[bool, li
     return not reasons, reasons
 
 
-def _write_json(path: Path, value: Any) -> None:
+def _write_json(path: Path, value: Any, *, compact: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(
+            value, ensure_ascii=False,
+            indent=None if compact else 2,
+            separators=(",", ":") if compact else None,
+        ) + "\n",
         encoding="utf-8",
     )
+
+
+def check_execution_deadline(deadline: float | None) -> None:
+    """在进入下一次操作前检查取消信号和本轮剩余时间。"""
+    check_execution_budget(deadline, clock=monotonic)
+
+
+@contextmanager
+def _provider_operation(deadline: float | None) -> Iterator[None]:
+    check_execution_deadline(deadline)
+    try:
+        yield
+    except _NON_RECOVERABLE_ERRORS:
+        raise
+    except Exception:
+        check_execution_deadline(deadline)
+        raise
+    check_execution_deadline(deadline)
 
 
 def execute_provider_plan(
@@ -95,8 +137,11 @@ def execute_provider_plan(
     normalizer: Callable[..., dict[str, Any]],
     output_dir: Path,
     locked_routes: dict[str, list[str]] | None = None,
+    compact_selected_predictions: bool = False,
+    deadline: float | None = None,
+    materialize_input: Callable[[str], None] | None = None,
 ) -> ProviderExecutionResult:
-    """Execute the supplied provider chains as deterministic escalation waves."""
+    """按确定的升级轮次执行服务商链，并按配置保存预测证据。"""
     policy = deepcopy(execution_plan.data) if locked_routes is not None else execution_plan.data
     tasks = policy.get("tasks")
     if not isinstance(tasks, list):
@@ -108,9 +153,10 @@ def execute_provider_plan(
     observation = current_observation()
     if observation is not None:
         observation.tasks_known(len(policy_ids))
-    validate_runtime_provider_closure(
-        policy, provider_configs, registry=registry, locked_routes=locked_routes,
-    )
+    with _provider_operation(deadline):
+        validate_runtime_provider_closure(
+            policy, provider_configs, registry=registry, locked_routes=locked_routes,
+        )
 
     output_dir = Path(output_dir)
     selected_dir = output_dir / "selected_predictions"
@@ -128,6 +174,8 @@ def execute_provider_plan(
         for task_id in policy_ids
     }
     providers: dict[str, Provider] = {}
+    startup_errors: dict[str, str] = {}
+    prepared_inputs: set[str] = set()
     batch_history: list[dict[str, Any]] = []
 
     execution_error: BaseException | None = None
@@ -154,76 +202,105 @@ def execute_provider_plan(
                 groups[chain[state["next_index"]]].append(task_id)
 
             for provider_name in sorted(groups):
-                check_parse_cancelled()
+                check_execution_deadline(deadline)
                 provider = providers.get(provider_name)
-                if provider is None:
+                if provider is None and provider_name not in startup_errors:
                     if observation is not None:
                         observation.provider_started(provider_name, groups[provider_name])
-                    config = provider_configs.get(provider_name)
-                    if not isinstance(config, dict):
-                        raise ValueError(f"missing provider config: {provider_name}")
-                    provider = registry.create(provider_name, config)
-                    providers[provider_name] = provider
-                    preflight = provider.preflight()
-                    if not preflight.available:
-                        raise RuntimeError(
-                            f"provider preflight failed: {provider_name}: {preflight.detail}"
-                        )
-                    provider.initialize()
-                    if observation is not None:
-                        observation.progress("provider_initialized", "provider_execution")
+                    try:
+                        config = provider_configs[provider_name]
+                        with _provider_operation(deadline):
+                            provider = registry.create(provider_name, config)
+                            providers[provider_name] = provider
+                            if deadline is not None:
+                                set_deadline = getattr(provider, "set_deadline", None)
+                                if callable(set_deadline):
+                                    set_deadline(deadline)
+                        with _provider_operation(deadline):
+                            preflight = provider.preflight()
+                        if not preflight.available:
+                            raise RuntimeError(
+                                f"provider preflight failed: {provider_name}: {preflight.detail}"
+                            )
+                        with _provider_operation(deadline):
+                            provider.initialize()
+                    except _NON_RECOVERABLE_ERRORS:
+                        raise
+                    except Exception as exc:
+                        if locked_routes is not None:
+                            raise
+                        if observation is not None:
+                            observation.failure("provider_startup_failed", exc)
+                        # 先回收启动了一部分的引擎，再把任务交给后续候选。
+                        failed_provider = providers.pop(provider_name, None)
+                        if failed_provider is not None:
+                            try:
+                                failed_provider.close()
+                            except Exception as cleanup_error:
+                                if observation is not None:
+                                    observation.failure("provider_cleanup_failed", cleanup_error, provider=provider_name)
+                                exc.add_note(f"Provider {provider_name} 清理失败：{type(cleanup_error).__name__}")
+                                raise exc from cleanup_error
+                        startup_errors[provider_name] = f"{type(exc).__name__}: {exc}"
+                    else:
+                        if observation is not None:
+                            observation.progress("provider_initialized", "provider_execution")
 
                 task_ids = groups[provider_name]
                 batch_history.append(
                     {"wave": wave, "provider": provider_name, "task_ids": task_ids}
                 )
                 for task_id in task_ids:
-                    check_parse_cancelled()
+                    check_execution_deadline(deadline)
                     task = task_index[task_id]
                     state = states[task_id]
+                    startup_error = startup_errors.get(provider_name)
+                    if startup_error is None and materialize_input is not None and task_id not in prepared_inputs:
+                        # 输入错误属于任务本身，换识别工具也无法恢复。
+                        if observation is not None:
+                            observation.progress("fallback_input_rendering", "fallback_planning")
+                        with _provider_operation(deadline):
+                            materialize_input(task_id)
+                        prepared_inputs.add(task_id)
                     if observation is not None:
                         observation.task_started(provider_name, task_id)
                     raw = None
-                    try:
-                        raw = provider.execute(
-                            ProviderTask(
-                                task_id=task_id,
-                                capability_route=str(task.get("capability_route") or ""),
-                                input_image=Path(str(task.get("input_image") or "")),
-                                metadata=deepcopy(task) if locked_routes is not None else task,
-                            )
-                        )
-                        if locked_routes is not None and (raw.provider != provider_name or raw.task_id != task_id):
-                            raise ProviderClosureError(f"task={task_id}: Provider result identity mismatch")
-                        raw_path = output_dir / "provider_raw" / f"{task_id}.json"
-                        manifest_path = output_dir / "provider_raw" / "runtime_manifest.json"
-                        canonical = normalizer(
-                            raw,
-                            task,
-                            result_path=raw_path,
-                            manifest_path=manifest_path,
-                        )
-                        if locked_routes is not None and (
-                            canonical.get("task_id") != task_id
-                            or (canonical.get("provider") or {}).get("name") != provider_name
-                        ):
-                            raise ProviderClosureError(f"task={task_id}: normalized Provider identity mismatch")
-                    except (ProviderClosureError, ProviderAssetIntegrityError, WorkerShutdownError):
-                        raise
-                    except Exception as exc:
-                        if observation is not None:
-                            observation.failure("provider_task_failed", exc)
-                        canonical = {
-                            "task_id": task_id,
-                            "provider": {"name": provider_name},
-                            "status": "FAILED",
-                            "text": {"availability": "NOT_EMITTED", "content": ""},
-                            "tables": {"availability": "NOT_EMITTED", "items": []},
-                            "formulas": {"availability": "NOT_EMITTED", "items": []},
-                            "reading_blocks": {"availability": "NOT_EMITTED", "items": []},
-                            "relations": {"availability": "NOT_EMITTED", "items": []},
-                            "exception": f"{type(exc).__name__}: {exc}",
-                        }
+                    if startup_error is not None:
+                        canonical = _failed_prediction(task_id, provider_name, startup_error)
+                    else:
+                        try:
+                            with _provider_operation(deadline):
+                                raw = provider.execute(
+                                    ProviderTask(
+                                        task_id=task_id,
+                                        capability_route=str(task.get("capability_route") or ""),
+                                        input_image=Path(str(task.get("input_image") or "")),
+                                        metadata=deepcopy(task) if locked_routes is not None else task,
+                                        deadline=deadline,
+                                    )
+                                )
+                            if locked_routes is not None and (raw.provider != provider_name or raw.task_id != task_id):
+                                raise ProviderClosureError(f"task={task_id}: Provider result identity mismatch")
+                            raw_path = output_dir / "provider_raw" / f"{task_id}.json"
+                            manifest_path = output_dir / "provider_raw" / "runtime_manifest.json"
+                            with _provider_operation(deadline):
+                                canonical = normalizer(
+                                    raw,
+                                    task,
+                                    result_path=raw_path,
+                                    manifest_path=manifest_path,
+                                )
+                            if locked_routes is not None and (
+                                canonical.get("task_id") != task_id
+                                or (canonical.get("provider") or {}).get("name") != provider_name
+                            ):
+                                raise ProviderClosureError(f"task={task_id}: normalized Provider identity mismatch")
+                        except _NON_RECOVERABLE_ERRORS:
+                            raise
+                        except Exception as exc:
+                            if observation is not None:
+                                observation.failure("provider_task_failed", exc)
+                            canonical = _failed_prediction(task_id, provider_name, f"{type(exc).__name__}: {exc}")
                     diagnostic_task = dict(task, provider=provider_name)
                     diagnostic = supplemental_diagnostics(
                         raw, diagnostic_task,
@@ -236,17 +313,22 @@ def execute_provider_plan(
                         (provider_name == "mineru_local" and diagnostic["capture_status"] != "COMPLETE")
                     ):
                         observation.diagnostic("supplemental_evidence_observed", supplemental_diagnostics=diagnostic)
-                    accepted, triggers = _evaluate(canonical, task)
-                    state["attempts"].append(
-                        {
-                            "provider": provider_name,
-                            "chain_index": state["next_index"],
-                            "accepted": accepted,
-                            "escalation_triggers": triggers,
-                            "canonical": canonical,
-                            "supplemental_diagnostics": diagnostic,
-                        }
+                    accepted, triggers = (
+                        (False, ["PROVIDER_STARTUP_FAILED"]) if startup_error is not None
+                        else _evaluate(canonical, task)
                     )
+                    attempt = {
+                        "provider": provider_name,
+                        "chain_index": state["next_index"],
+                        "accepted": accepted,
+                        "escalation_triggers": triggers,
+                        "canonical": canonical,
+                        "supplemental_diagnostics": diagnostic,
+                    }
+                    if compact_selected_predictions and accepted:
+                        # 已接受的预测由包装对象中的 selected_canonical 保存。
+                        del attempt["canonical"]
+                    state["attempts"].append(attempt)
                     if accepted:
                         state["selected_provider"] = provider_name
                         state["selected_canonical"] = canonical
@@ -259,8 +341,6 @@ def execute_provider_plan(
                             status=str(canonical.get("status") or ""),
                         )
             wave += 1
-            if wave > 10:
-                raise RuntimeError("provider escalation wave exceeded 10")
     except BaseException as exc:
         execution_error = exc
         if observation is not None:
@@ -285,6 +365,8 @@ def execute_provider_plan(
                 observation.mark_provider_cleanup_failure(failed_provider)
             raise cleanup_error
 
+    # 只有在时限内走完整条链，才能按策略记录终止保全。
+    check_execution_deadline(deadline)
     selected_counts: Counter[str] = Counter()
     attempt_counts: Counter[str] = Counter()
     selected_index: list[dict[str, Any]] = []
@@ -318,14 +400,13 @@ def execute_provider_plan(
             ),
             "pipeline_failure": bool(state["failure"]),
             "attempts": state["attempts"],
-            # Stage 10 consumes the selected canonical prediction directly.
-            # Keep the historical alias below for readers of the Stage 9
-            # wrapper, but make the producer/consumer contract explicit.
             "selected_canonical": state["selected_canonical"],
-            "canonical_prediction": state["selected_canonical"],
         }
+        if not compact_selected_predictions:
+            # 完整模式继续提供旧调用方使用的字段别名。
+            wrapper["canonical_prediction"] = state["selected_canonical"]
         selected_path = selected_dir / f"{task_id}.json"
-        _write_json(selected_path, wrapper)
+        _write_json(selected_path, wrapper, compact=compact_selected_predictions)
         selected_predictions.append(wrapper)
         selected_index.append(
             {
@@ -363,6 +444,7 @@ def execute_provider_plan(
         ],
         "selected_predictions": selected_index,
     }
+    check_execution_deadline(deadline)
     _write_json(output_dir / "production_execution_manifest.json", manifest)
     index = {
         "schema_version": "1.0",
@@ -389,7 +471,7 @@ def execute_fallback(
     normalizer: Callable[..., dict[str, Any]],
     output_dir: Path,
 ) -> dict[str, Any]:
-    """Compatibility API validating the policy against the provider plan."""
+    """兼容接口，用于验证路由策略是否与服务商计划一致。"""
     tasks = policy.get("tasks")
     plan_tasks = plan.get("tasks")
     if not isinstance(tasks, list) or not isinstance(plan_tasks, list):

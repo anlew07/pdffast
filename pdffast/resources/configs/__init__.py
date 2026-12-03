@@ -1,1 +1,1 @@
-"""Bundled default runtime configurations."""
+"""随包提供的默认运行时配置。"""

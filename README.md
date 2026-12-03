@@ -1,161 +1,109 @@
 # PDFFast
 
-PDFFast V3 是本地 PDF 解析工具。通过原生文本与版面证据发现文档结构，按需调用
-Provider 恢复内容，输出 Markdown、Canonical JSON 和 Audit。章节发现不依赖固定申报书模板。
+PDFFast 是一个可以独立运行的本地 PDF 解析项目。它从 PDF 提取正文、标题、段落、表格和阅读顺序，在原生内容不足时按需调用 OCR 或版面解析工具，输出可阅读的 Markdown、结构化 JSON 和审计结果。可以用命令行处理文件，在 Python 中嵌入，或启动 HTTP 服务供其他系统调用。
 
-V3 正式 Runtime 由 Pipeline 统一编排，通过 Python 对象传递 Native、Evidence、Quality、
-Fallback 和 Canonical 等计算结果。JSON、Provider 文件和结构化事件用于诊断、审计与回放，
-**不作为同次运行的内部数据总线**。源码中的部分 Stage 编号是内部兼容标识，不代表恢复了
-旧版文件串联架构。
+## 解析流程
 
-当前 V3 主线为 [main](https://github.com/anlew07/pdffast/tree/main)。
-JudgeAI 使用主线发布的 Embedded Execution V1。部署时固定 PDFFast Git 提交，升级时更新部署锁，并在目标环境重新验证身份、运行时和真实调用。
-
-## 文档入口
-
-- [V3 快速上手](docs/QUICKSTART_ZH.md)
-- [V3 架构](docs/ARCHITECTURE.md)
-- [V3 Pipeline](docs/PIPELINE.md)
-- [Provider Runtime 环境与安装](docs/PROVIDER_RUNTIME_ENVIRONMENTS.md)
-- [Provider 插件接入](docs/PROVIDER_PLUGINS_ZH.md)
-- [Python 与 HTTP 接入](docs/INTEGRATION_ZH.md)
-- [排查常见问题](docs/TROUBLESHOOTING_ZH.md)
-- [输出模式](docs/OUTPUT_MODES_ZH.md)
-- [生产解析身份合同](docs/contracts/production_parser_identity_v1.md)
-- [JudgeAI Embedded 接入合同](docs/integration/JUDGEAI_EMBEDDED_EXECUTION_CONTRACT_V1.md)
-- [部署恢复合同](docs/contracts/deployment_control_v1.md)
-- [文档索引与历史报告说明](docs/README.md)
-
-## 环境准备
-
-Python 3.12+，使用仓库锁文件管理依赖。开发与服务依赖：
-
-```bash
-uv sync --locked --extra dev --extra service
+```text
+PDF → 提取原生文本与版面 → 判断内容质量 → 按需补解析 → 组装文档 → 渲染与审计
 ```
 
-若当前主环境需要执行 RapidOCR / PaddleOCR Provider，再安装主环境 OCR 依赖：
+带有完整文本层的页面可以直接走原生解析。扫描件、图文混排和复杂版面可能需要配置相应的解析工具。章节发现基于文档内容和版面证据，支持处理不同版式。
+
+## 安装
+
+需要 Python 3.12+ 和 `uv`。在 PDFFast 源码根目录执行：
 
 ```bash
-uv sync --locked --extra dev --extra service --extra runtime-main
+uv sync --locked
 ```
 
-Docling、MinerU、Marker 使用仓库内独立 Worker Runtime：
+首次试用可以把一份文本可选中的 PDF 放到当前目录，命名为 `document.pdf`。需要解析扫描件时，再按实际使用的工具准备依赖和模型，见下文的「配置解析工具」。
+
+## 使用方式
+
+### 命令行
 
 ```bash
-uv sync --project runtimes/docling
-uv sync --project runtimes/mineru
-uv sync --project runtimes/marker
+uv run python -m scripts.run_pipeline ./document.pdf \
+  --output-root ./outputs \
+  --run-id demo-cli
 ```
 
-Indra 使用独立安装脚本与模型版本清单，见
-[Provider Runtime 环境说明](docs/PROVIDER_RUNTIME_ENVIRONMENTS.md)。
+成功时，终端显示状态和结果文件路径，Markdown 位于 `outputs/demo-cli/result/document.md`。批量执行可以省略 `--run-id`，由命令为每次运行生成标识。
 
-以上命令只管理 Python 依赖，不代表模型资产已就绪，也不代表真实 PDF 解析已验收。
-模型和外部缓存不提交到 Git。
-
-## Provider 可插拔
-
-默认生产 Provider 集合与候选顺序由冻结策略管理。新引擎通过本地显式注册启用，不自动扫描
-第三方插件，也不会自动进入 JudgeAI 已锁定的生产版本。
-
-新增 Provider 需要实现 Adapter、Normalizer，并在可信的 `configs/providers.json` 中显式声明
-插件和 Provider 配置；完成合同测试、预检和真实样本验证后，才可通过 Profile 或候选链配置
-参与生产路由。MiniCPM-OCR 是独立 Benchmark 候选，不进入默认生产路由。
-
-**引擎注册成功不代表内容准确、性能合格或生产准入。** 解析前仍需验证 Provider 环境、
-模型资产、配置身份与候选闭包。
-
-## Python 使用
-
-从仓库根目录运行：
+### Python API
 
 ```python
 from pathlib import Path
 
 from pdffast import PDFFastParser
 
-project_root = Path.cwd()
-parser = PDFFastParser(
-    project_root=project_root,
-    output_root=project_root / "outputs",
-    output_mode="minimal",
-)
-result = parser.parse(Path("document.pdf"), run_id="example_run")
+parser = PDFFastParser(output_root=Path("./outputs"))
+result = parser.parse(Path("./document.pdf"), run_id="demo-python")
+
 print(result.markdown)
-print(result.audit)
+print(result.artifacts["result_document"])
 ```
 
-每次解析使用独立 `run_id`。稳定结果位于：
+`ParseResult` 提供 `markdown`、`canonical`、`audit` 和 `artifacts`。Python API 默认使用随包提供的配置；若要读取检出目录的 `configs/`，构造时传入 `project_root=Path.cwd()`。多个任务并行执行时，请为每次调用分配独立的 `run_id`。
 
-```text
-outputs/<run_id>/result/
-  document.json
-  document.md
-  audit.json
-  manifest.json
-```
-
-Manifest 保存输入 PDF 的 SHA-256、字节数及采集状态。Manifest 存在不代表解析完成；
-应以最终状态、结果文件和 Audit 为准。
-
-## JudgeAI Embedded 接入
-
-锁定 Production Profile 后，Python 使用 `PDFFastParser.parse_request(pdf_path, request)`，CLI 通过 `--expected-input-sha256` 启用 Embedded JSON 模式。调用方提供每次执行的 `run_id` 和预期 PDF SHA-256，再核对回执、Audit 与产物摘要。成功或部分完成时，结果位于 `ParseResult.execution_contract` 和根 Manifest。
-
-具体请求、部署预检、退出码与验签步骤见 [JudgeAI Embedded 接入合同](docs/integration/JUDGEAI_EMBEDDED_EXECUTION_CONTRACT_V1.md)。
-
-## HTTP 服务
-
-安装 service extra 后可运行：
+### HTTP 服务
 
 ```bash
-PDFFAST_HOST=127.0.0.1 PDFFAST_PORT=8020 PDFFAST_LOG_MODE=normal \
-  uv run python -m pdffast.service
+uv sync --locked --extra service
+uv run python -m pdffast.service
 ```
 
-- `GET /health`：服务健康检查，不表示所有模型均已实际推理验收。
-- `POST /parse`：multipart 上传字段 `file`。
-- 响应包含 `schema_version: "1.0"`、`run_id`、`markdown`、`canonical` 和 `audit`。该服务使用独立的 HTTP 合同。
-
-## 测试
-
-默认测试只包含可重复的当前 V3 单元与合同测试，不依赖旧工程目录、历史运行输出或真实模型：
+在另一个终端检查服务并上传 PDF：
 
 ```bash
+curl -fsS http://127.0.0.1:8020/health
+curl -fsS -F 'file=@./document.pdf;type=application/pdf' \
+  http://127.0.0.1:8020/parse > response.json
+```
+
+`POST /parse` 返回 `schema_version`、`run_id`、`markdown`、`canonical` 和 `audit`。服务默认把结果写到 `outputs/service/<run_id>/result/`。`GET /health` 用于确认 HTTP 服务已启动。服务配置、错误处理和容器入口见 [Python 与 HTTP 接入](docs/INTEGRATION_ZH.md)。
+
+## 输出文件
+
+每次解析的稳定结果位于 `<output_root>/<run_id>/result/`。
+
+| 文件 | 用途 |
+| --- | --- |
+| `document.md` | 阅读、检索和下游处理 |
+| `document.json` | Canonical 结构化文档，供代码读取 |
+| `audit.json` | 文档结构、来源和渲染边界的核对结果 |
+| `manifest.json` | 结果索引和输入文件身份 |
+
+默认使用 `minimal` 模式；排查异常可以通过 Python API 使用 `output_mode="diagnostic"` 获取日志，开发和回归检查可以使用 `full` 查看更多中间产物。详见 [输出模式](docs/OUTPUT_MODES_ZH.md)。
+
+## 配置解析工具
+
+- **配置已有工具。** 在 [`configs/providers.json`](configs/providers.json) 中管理 Provider、模型路径和运行环境。若要使用自己的配置文件，CLI 通过 `--provider-config` 指定，Python 通过 `provider_config_path` 指定。候选链通过 `provider_chain_overrides` 设置。
+- **准备运行环境。** RapidOCR 和 PaddleOCR 使用主环境，可通过 `uv sync --locked --extra runtime-main` 安装依赖。Docling、MinerU、Marker 和 Indra 使用独立 Worker 环境。模型资产按所用 Provider 单独准备；同时运行 HTTP 服务时，在同步命令中保留 `--extra service`。 [运行环境与模型](docs/PROVIDER_RUNTIME_ENVIRONMENTS.md)
+- **接入新工具。** 实现 Adapter 和 Normalizer，在本地配置里注册插件，再把该 Provider 加入所需任务的候选链。 [插件接入](docs/PROVIDER_PLUGINS_ZH.md) · [配置目录](configs/README.md)
+
+复杂扫描件的识别质量取决于输入和所选模型。Audit 验收文档结构与输出边界；文字、表格和公式的准确率可以用带标注的样本单独评测。 [Provider 评测](docs/PROVIDER_BENCHMARK_ZH.md)
+
+## 开发与文档
+
+```bash
+uv sync --locked --extra dev --extra service
 uv run pytest -q
 ```
 
-需要真实 PDF 样本的回归测试单独运行。测试数据根目录应包含
-`benchmark/samples/real/case_003.pdf` 等样本：
+默认测试覆盖核心解析、接口和产物契约。 [真实数据回归](tests/regression/README.md) · [历史迁移测试](tests/migration/README.md)
 
-```bash
-PDFFAST_TEST_DATA_ROOT=/path/to/test-data \
-  uv run pytest -q -m regression
-```
+| 目录 | 内容 |
+| --- | --- |
+| [`pdffast/`](pdffast/) | 解析核心、Provider、文档输出和 HTTP 适配 |
+| [`configs/`](configs/) · [`runtimes/`](runtimes/) | Provider 配置、路由策略和隔离运行环境 |
+| [`scripts/`](scripts/) · [`tools/`](tools/) | 命令行、维护脚本和离线评测 |
+| [`docs/`](docs/) · [`tests/`](tests/) | 使用文档、契约、测试和回归用例 |
 
-依赖既有 case_003 / case_004 产物的回归测试还需要设置
-`PDFFAST_REGRESSION_ARTIFACTS_ROOT`，其目录下可包含
-`final_structure_regression/case_002`、`case_003`、`case_004`，
-`template_removal_review/case_003`、`case_004`，以及
-`mineru_case003_pages43_44_validation/run_3fe3efd98b/page_43` 至 `page_46`。
+[快速上手](docs/QUICKSTART_ZH.md) · [架构](docs/ARCHITECTURE.md) · [解析流程](docs/PIPELINE.md) · [排查常见问题](docs/TROUBLESHOOTING_ZH.md) · [完整文档索引](docs/README.md)
 
-V2 → V3 的历史迁移对照测试已隔离到 `tests/migration`，不参与默认测试。只有需要复核历史迁移
-时才运行：
+## JudgeAI 集成
 
-```bash
-PDFFAST_REFERENCE_ROOT=/path/to/read-only-v2 \
-PDFFAST_SAMPLE_PDF=/path/to/case_002.pdf \
-  uv run pytest -q -m migration
-```
-
-历史迁移测试需要只读旧工程和对应样本；它们不是 V3 运行时依赖，也不作为当前默认 CI 的
-通过依据。缺少真实样本、模型或历史数据时，相关专项不运行；SKIP 不代表端到端或内容质量验收通过。
-
-以本次验证的 Git 提交、环境和测试命令记录结果。历史报告中的测试数量、机器路径和环境版本只代表对应的验收运行。
-
-## 质量边界
-
-Provider 执行 SUCCESS、结果 accepted、HTTP 200 和 Audit PASS 都不能证明 OCR 逐字正确。
-复杂扫描页的人名、公式、缺句及正文关系仍可能需要人工核验。内容准确率必须通过带
-Ground Truth 的 PDF Benchmark 单独量化。
+JudgeAI 通过 Embedded Execution V1 调用 PDFFast，部署时固定 PDFFast 提交和生产 Profile，并根据回执、Audit 和产物摘要核验结果。请求格式、部署预检、退出码及升级流程见 [JudgeAI Embedded 接入指南](docs/integration/JUDGEAI_EMBEDDED_EXECUTION_CONTRACT_V1.md)。

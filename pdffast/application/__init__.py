@@ -1,1 +1,1 @@
-"""Application orchestration for PDFFast."""
+"""PDFFast 应用编排。"""
