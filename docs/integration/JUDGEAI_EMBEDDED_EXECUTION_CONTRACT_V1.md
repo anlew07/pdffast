@@ -1,10 +1,23 @@
-# JudgeAI Embedded Execution Contract V1
+# JudgeAI 接入 PDFFast Embedded V1
 
-本文件定义 JudgeAI 调用本地 PDFFast、接收回执和验证交付物的接口。Embedded V1 自 [PR #9 合并提交](https://github.com/anlew07/pdffast/commit/1bc1b9149718d23497845a61ade914f9a333da2e) 起可在 PDFFast `main` 使用。发布前的实测记录见 [B06-A5](../reviews/B06-A5_REAL_PDF_ACCEPTANCE.md)。
+本指南记录 JudgeAI 接入 PDFFast 所用的固定版本、调用方式和结果验证。
+
+## 下一轮 JudgeAI 审查使用哪个版本
+
+| 用途 | PDFFast Git 提交 |
+| --- | --- |
+| JudgeAI 全代码审查、修复和接入验证的目标 | [`d6fe09154367223518cf84c6fc59910898ac4ca1`](https://github.com/anlew07/pdffast/commit/d6fe09154367223518cf84c6fc59910898ac4ca1) |
+| 2026-12-03 核对的 JudgeAI 发布锁和本机运行时，可用于旧版对照 | [`1bc1b9149718d23497845a61ade914f9a333da2e`](https://github.com/anlew07/pdffast/commit/1bc1b9149718d23497845a61ade914f9a333da2e) |
+
+`d6fe091` 是本轮整理和缺陷修复完成时的 PDFFast 版本。后续检查 JudgeAI 如何调用解析器、复现 PDF 问题或修改接入代码时，统一从 GitHub 取这个提交。要对比旧行为，可以用同一份 PDF 在两个版本分别运行，记录各自的提交、Profile 和输出。
+
+目标仍使用 Embedded Execution V1。两版的合同 JSON Schema 文件及 `configs/profiles/production.indra-triple.json` 内容一致。源码身份、实际工具执行和输出仍需在新版本上核验。合并时，PDFFast 的本地测试与可用回归共 821 项通过、49 项跳过。真实 Provider、JudgeAI 端到端及目标机器部署另行验收。 [旧版真实 PDF 记录](../reviews/B06-A5_REAL_PDF_ACCEPTANCE.md)
+
+当前运行中的 JudgeAI 按自己的发布锁使用旧版。下一轮先在 GitHub 管理 JudgeAI 的审查改动，并将新版 PDFFast 检出到独立测试目录。实际升级运行环境时，再一起核对 JudgeAI 发布锁、PDFFast checkout 和本机部署登记。
 
 ## 部署前置条件
 
-固定通过验收的 PDFFast Git 提交，在目标机器上准备既有 Provider Runtime 和批准的模型。Indra 和 MinerU 资产清单由部署者在目标机器上使用仓库冻结脚本生成。清单包含本机文件身份，需随部署环境重新生成。见 [Provider Runtime 环境](../PROVIDER_RUNTIME_ENVIRONMENTS.md)。
+在专用测试环境检出上面的固定提交，并准备所选 Profile 所需的 Python、Worker 和模型。Indra 和 MinerU 的资产清单由目标机器上的冻结脚本生成，包含本机文件身份。 [Provider Runtime 环境](../PROVIDER_RUNTIME_ENVIRONMENTS.md)
 
 在 PDFFast checkout 根目录先确认锁定 Profile 通过预检。
 
@@ -12,10 +25,10 @@
 .venv/bin/python -m pdffast.preflight \
   --project-root "$PWD" \
   --provider-profile "$PWD/configs/profiles/production.indra-triple.json" \
-  --json
+  --verify-assets --probe --json
 ```
 
-预检通过后，使用相同 checkout、Profile 和 Python 环境启动 Embedded CLI。JudgeAI 升级时要重新核对部署身份并完成真实项目联调。采用 macOS 受管模式时，还需运行 [部署 Health](../contracts/deployment_control_v1.md) 并验收 Worker 调用、恢复和取消。
+预检通过后，使用相同 checkout、Profile 和 Python 环境启动 Embedded CLI。JudgeAI 正式切换前，先核对部署身份，再用真实项目验证上传、Worker 解析、Audit 和下游评审。采用 macOS 受管模式时，另行验证 Worker 恢复和取消。 [部署 Health](../contracts/deployment_control_v1.md)
 
 ## 调用
 
