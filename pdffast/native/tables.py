@@ -2,41 +2,41 @@
 # -*- coding: utf-8 -*-
 
 """
-Stage 5 — Table Recovery v0.4.0
-===============================
+表格恢复 v0.4.0
+================
 
 本版在 v0.3.9 基线上增加三项通用能力：
-1. 保留 v0.3.8 的 logical row provenance 与跨页恢复逻辑；
-2. 新增页内 table bottom overflow recovery：当 Stage1 原生 word 仅因 table candidate
-   底边略早结束而落在最后一行 cell 外时，使用几何连续性将其恢复回对应 cell。
-   该恢复不读取具体字符串、不按 case/page 特判，并记录 source_word_indices 作为 ownership 证据。
+1. 保留 v0.3.8 的逻辑行来源与跨页恢复逻辑。
+2. 新增页内表格底边溢出恢复。如果原生词元因表格候选
+   底边略短而落在最后一行单元格外，则依据几何连续性恢复到对应单元格。
+   该恢复不读取具体字符串、不按样本或页码特判，并用 source_word_indices 记录词元归属。
 
-    删除 v0.2.3 中“空 cell 用 chars 几何补全”的逻辑。
+    移除 v0.2.3 中依据字符位置填补空单元格的逻辑。
 
 原因：
-    - extracted_data 里的空 cell 不一定是漏解析；
-    - 可能是 rowspan / colspan 占位、真实空字段、异常表格候选、
-      扫描/乱码附件页中的伪 cell；
-    - case_003 已验证：几何补全在复杂附件页会产生明显误补风险。
+    - extracted_data 中的空单元格也可能是正常结果。
+    - 可能来自 rowspan 或 colspan 占位、真实空字段、异常表格候选，
+        或扫描及乱码附件页中的伪单元格。
+    - case_003 显示，复杂附件页中的几何补全存在明显误补风险。
 
 因此本版原则变为：
 
-    1. Stage 1 extracted_data 仍是单页表格的基础内容来源；
-    2. 非空 cell 原样保留；
-    3. 空 cell 也原样保留为空；
-    4. 不用 chars / words 猜测空 cell 内容；仅允许对 table bottom 外、与最后一行
-       已有 cell 文本在几何上连续的 Stage1 native words 做保守 overflow continuation；
+    1. 原始证据的 extracted_data 仍是单页表格的基础内容来源。
+    2. 保留非空单元格的原有内容。
+    3. 保持空单元格为空。
+    4. 仅恢复表格底边之外、与末行已有单元格的文本在几何位置上连续的
+          原生词元，不根据字符或词元填补空单元格。
     5. 不重新打开 PDF；
-    6. 无表格页继续直接使用 Stage 1 native_text；
-    7. Stage 5.2 只负责“稳定保留单页表格结构”，不负责修正文。
+    6. 无表格的页面继续复用原始证据的 native_text。
+    7. 页内表格恢复只负责稳定保留单页表格结构，正文交由原生文本流组织。
 
 当前仍不做：
     - 水印 / 页眉 / 页脚
-    - 正文 text flow
-    - OCR / CID 乱码
+    - 正文文本流
+    - OCR 和 CID 乱码
     - rowspan / colspan 语义恢复
     - 跨页表格之外的正文流重建
-    - Quality Gate
+    - 质量判定
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ VERSION = "0.4.1"
 
 
 # =============================================================================
-# IO
+# 输入与输出
 # =============================================================================
 
 
@@ -87,7 +87,7 @@ def load_snapshot(path: Path) -> dict[int, dict[str, Any]]:
 
 
 # =============================================================================
-# Text helpers
+# 文本处理
 # =============================================================================
 
 
@@ -135,7 +135,7 @@ def display_cell_text(value: Any) -> str:
 
 
 # =============================================================================
-# Geometry helper
+# 几何处理
 # =============================================================================
 
 
@@ -179,7 +179,7 @@ def normalize_bbox(value: Any) -> dict[str, float] | None:
 
 
 # =============================================================================
-# Stage 5.2.1 — Page-local table bottom overflow recovery
+# 恢复越过页内表格底边的内容
 # =============================================================================
 #
 # 目标：
@@ -188,7 +188,7 @@ def normalize_bbox(value: Any) -> dict[str, float] | None:
 #
 # 这里只做“证据驱动的几何续接”，不做语义补写：
 #   - 仅检查最后一个几何 row；
-#   - 候选必须来自 Stage1 native words；
+#   - 候选词必须来自原始证据中的原生文本。
 #   - 候选中心必须仍落在某个最后 row cell 的水平范围内；
 #   - 与该 cell 当前最底部视觉行的垂直距离必须接近正常行距；
 #   - x 起点/水平覆盖必须与该 cell 尾行一致；
@@ -299,7 +299,7 @@ def join_native_word_fragments(
     fragments: list[str],
 ) -> str:
     """
-    仅把同一视觉行上的 Stage1 word 片段连接起来。
+    仅连接同一视觉行上原始证据中的词元片段。
 
     中文/标点边界直接相接；
     两侧都以 ASCII 字母/数字结束和开始时保留一个空格，
@@ -341,14 +341,14 @@ def recover_table_bottom_overflow(
     list[dict[str, Any]],
 ]:
     """
-    对单个 Stage1 table candidate 做保守的底边续行恢复。
+    对单个原始表格候选进行保守的底边溢出恢复。
 
     返回：
         recovered_rows
         recoveries
 
-    recoveries 中记录 source_word_indices，后续阶段可以把这些
-    raw words 视为已被 table materialization 消费，避免正文重复。
+    recoveries 记录 source_word_indices，下游据此识别
+    已经归入表格的原生词元，避免在正文中重复输出。
     """
     rows = extracted_rows(table)
 
@@ -815,7 +815,7 @@ def recovered_word_index_set(
 
 
 # =============================================================================
-# Stage 1 table access
+# 读取原始证据中的表格
 # =============================================================================
 
 
@@ -851,8 +851,8 @@ def extracted_rows(
     table: dict[str, Any],
 ) -> list[list[str]]:
     """
-    Stage 5.2 v0.2.4：
-    只读取 Stage 1 extracted_data，不再二次重建 cell。
+    页内表格恢复 v0.2.4。
+    只从原始证据读取 extracted_data，无需再次构建单元格。
     """
     data = table.get("extracted_data")
 
@@ -877,7 +877,7 @@ def extracted_rows(
 
 
 # =============================================================================
-# Stage 5.3.1 — Cross-page table fragment confirmation + association
+# 确认并关联跨页表格片段
 # =============================================================================
 
 
@@ -885,15 +885,15 @@ EDGE_ROW_WINDOW = 4
 
 # 通用结构阈值，不依赖 case/page/字段/具体字符串。
 # 两个阈值之间保留较宽灰区：
-#   >= 0.90  -> confirmed
-#   <= 0.60  -> rejected
+# 分数 ≥ 0.90 时确认
+# 分数 ≤ 0.60 时拒绝
 #   中间      -> unresolved
 SCHEMA_CONFIRM_THRESHOLD = 0.90
 SCHEMA_REJECT_THRESHOLD = 0.60
 
-# Stage 5.3.1 schema-transition fallback:
+# 确认跨页表格片段时兼容旧版数据结构。
 # 不降低全局 0.90 阈值，只处理同一已观察章节中
-# 由 Stage5 补出来的 fallback candidate，且必须同时满足几何连续性。
+# 由表格恢复补出的回退候选，且必须同时满足几何连续性。
 SCHEMA_TRANSITION_MIN_SIMILARITY = 0.70
 SCHEMA_TRANSITION_MIN_X_OVERLAP = 0.90
 SCHEMA_TRANSITION_MIN_WIDTH_SIMILARITY = 0.85
@@ -951,8 +951,8 @@ def validate_cross_page_candidate_refs(
     snapshot_pages: dict[int, dict[str, Any]],
 ) -> dict[str, Any] | None:
     """
-    这里只验证 Stage 4 候选引用是否真实存在。
-    是否真的是同一张跨页表，交给后面的 schema confirmation。
+    这里只验证页面结构构建提供的候选引用确实存在。
+    跨页片段是否属于同一张表，由后续结构确认判断。
     """
     if not isinstance(candidate, dict):
         return None
@@ -1041,7 +1041,7 @@ def row_partition_signature(
     """
     把一行表格压缩成“列宽比例”。
 
-    只读取 Stage 1 cell bbox，不读取 cell 文本。
+    只读取原始证据的单元格边界框。
     """
     raw_cells = row.get("cells")
 
@@ -1131,7 +1131,7 @@ def partition_similarity(
     """
     归一化列宽结构相似度。
 
-    similarity = 1 - TV distance
+    相似度 = 1 - 总变差距离
                = 1 - 0.5 * sum(|a_i - b_i|)
 
     结果范围 [0, 1]：
@@ -1358,8 +1358,8 @@ def best_table_bbox(
     block_index: dict[str, dict[str, Any]],
 ) -> dict[str, float] | None:
     """
-    优先使用 Stage1 table bbox；
-    缺失时回退到 Stage4 table block bbox。
+    优先使用原始证据中的表格边界框。
+    缺失时使用候选表格块的边界框。
     """
     bbox = table_bbox_from_refs(
         refs,
@@ -1390,8 +1390,8 @@ def confirm_same_section_schema_transition(
     边界 row 的列宽结构会发生变化，导致纯 schema score
     从 >=0.90 降到 0.60~0.90 的灰区。
 
-    只允许 Stage5 same-section fallback candidate 使用此确认。
-    不能影响 Stage4 原候选，也不能降低全局 schema 阈值。
+    只对表格恢复补出的同章节回退候选执行此确认。
+    保持页面结构构建的原候选及全局结构阈值。
     """
     if (
         candidate.get("candidate_source")
@@ -1874,18 +1874,18 @@ def discover_same_section_fallback_candidates(
     existing_candidates: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """
-    补 Stage 4 的保守召回盲区。
+    补充页面结构构建保守策略可能遗漏的跨页候选。
 
-    某些跨页表格虽然属于同一逻辑表，但上一页 table 并没有
-    真正贴住页面底部，所以 Stage 4 不一定生成 boundary candidate。
+    同一逻辑表跨页时，上一页的表格可能没有贴近页面底部，
+    页面结构构建因此可能未生成跨页候选。
 
-    fallback 仅在以下条件成立时补候选：
+    仅在以下条件成立时补充回退候选。
       1. 两页物理相邻；
       2. section_id 相同；
       3. 两页属于同一已观察章节；
       4. 两页都有 table block；
       5. 只连接上一页最后一个 table 与下一页第一个 table；
-      6. Stage 4 尚未生成同一对 block 的 candidate。
+      6. 页面结构构建尚未为同一对表格块生成候选。
 
     这里只补 candidate。
     是否真属于同一张表，仍由原有 schema confirmation 判断。
@@ -2076,7 +2076,7 @@ def build_cross_page_table_groups(
 
 
 # =============================================================================
-# Stage 5.3.2 — Cross-page boundary row continuation detection
+# 检测跨页边界处的表格行续接
 # =============================================================================
 
 
@@ -2188,10 +2188,10 @@ def table_row_records(
     table: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """
-    把 Stage 1 的 row geometry 与 extracted_data 对齐。
+    将原始证据的表格行几何位置与 extracted_data 对齐。
 
     只使用：
-      - cell bbox
+        - 单元格边界框
       - cell 是否为空
 
     不使用具体文本语义。
@@ -2512,7 +2512,7 @@ def classify_boundary_row_relation(
     to_page_height: float,
 ) -> dict[str, Any]:
     """
-    Stage 5.3.2 v0.3.3
+    跨页边界行续接检测 v0.3.3
 
     只判断：
       ROW_CONTINUATION
@@ -2713,9 +2713,9 @@ def detect_confirmed_boundary_rows(
     edge_results: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """
-    只处理 Stage 5.3.1 已 CONFIRMED 的边。
+    只处理跨页片段确认中标为 CONFIRMED 的关联边。
 
-    rejected / unresolved 不进入 5.3.2。
+    拒绝或未解析的关联边不会进入续接判断。
     """
     results: list[dict[str, Any]] = []
 
@@ -2826,7 +2826,7 @@ def boundary_relation_counts(
 
 
 # =============================================================================
-# Stage 5.3.4 — Logical-table boundary footer filter
+# 过滤逻辑表格边界处的页脚
 # =============================================================================
 
 
@@ -2865,7 +2865,7 @@ def footer_page_markers(
     raw_page: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """
-    从 Stage1 words 中识别页脚页码。
+    从原始证据的词元中识别页脚页码。
 
     只接受：
       - 位于页面底部 10%；
@@ -3040,7 +3040,7 @@ def remove_one_footer_marker(
     after = text_value[match.end():]
 
     # 只整理删除点两侧的空白，避免
-    # "IEEE 3/29 Transactions" -> "IEEE  Transactions"。
+    # 例如从 “IEEE 3/29 Transactions” 去掉页码后得到 “IEEE  Transactions”。
     left = before.rstrip(" \t")
     right = after.lstrip(" \t")
 
@@ -3098,9 +3098,9 @@ def clean_logical_table_row(
     row: list[str],
 ) -> tuple[list[str], int]:
     """
-    对 logical table 的普通 row 做页脚页码清理。
+    清理逻辑表格普通行中的页脚页码。
 
-    只改逻辑视图，不改 Stage1 evidence 和 result.md。
+    只处理逻辑视图，保留原始证据和 result.md。
     """
     rows = table.get("rows")
 
@@ -3165,7 +3165,7 @@ def clean_logical_table_row(
 
 
 # =============================================================================
-# Stage 5.3.3 — Cross-page row / cell recovery
+# 恢复跨页表格的行和单元格
 # =============================================================================
 
 
@@ -3329,7 +3329,7 @@ def merge_continuation_fragments(
     将同一逻辑 row 的多个分页 fragment 合并为一行。
 
     关键原则：
-    - 只对 Stage 5.3.2 已确认的 ROW_CONTINUATION 使用；
+    - 仅合并续接判断标为 ROW_CONTINUATION 的边界行。
     - cell 对齐仅靠横向 geometry；
     - 文本片段按物理页顺序拼在同一个 cell 中；
     - 不做中文/英文智能断词修复，页间文本用换行连接；
@@ -3660,8 +3660,8 @@ def skipped_artifact_row_keys(
     boundary_results: list[dict[str, Any]],
 ) -> set[tuple[int, int, int]]:
     """
-    Stage 5.3.2 已明确识别出的底部伪 row，
-    在 logical table 中不再当作表格数据行。
+    跨页边界行续接检测已识别出底部伪行，
+    无需将它们纳入逻辑表格的数据行。
 
     物理 pages 仍完整保留，不删除原始内容。
     """
@@ -4009,7 +4009,7 @@ def render_cross_page_logical_tables(
     logical_tables: list[dict[str, Any]],
 ) -> str:
     """
-    仅用于人工检查 Stage 5.3.3 的恢复结果。
+    供人工检查跨页逻辑表的恢复结果。
 
     不替代 result.md。
     result.md 仍然是逐物理页视图。
@@ -4054,7 +4054,7 @@ def render_cross_page_logical_tables(
 
 
 # =============================================================================
-# Page composition
+# 按页组织表格内容
 # =============================================================================
 
 
@@ -4097,12 +4097,12 @@ def annotate_table_rows_with_checkbox_controls(
     controls: list[dict[str, Any]],
 ) -> tuple[list[list[str]], list[dict[str, Any]]]:
     """
-    把 Stage4 已确认的 native vector checkbox 状态物化到 Stage5 table rows。
+    将页面结构识别出的原生矢量复选框状态写入恢复后的表格行。
 
     只使用：
-      - checkbox / label 几何；
-      - Stage1 table cell 几何；
-      - label 原生文本。
+        - 复选框和标签的几何位置
+        - 原始证据中单元格的几何位置
+        - 标签的原生文本
 
     不读取业务字段名，不按 case/page/string 特判。
     """
@@ -4238,7 +4238,7 @@ def build_page_items(
     if not isinstance(checkbox_controls, list):
         checkbox_controls = []
 
-    # 无任何表格结构页：Stage5 不重新组织普通正文。
+    # 没有表格结构的页面保持原有正文组织。
     if not table_blocks and not gridless_candidates:
         native_text = clean_text(
             raw_page.get("native_text")
@@ -4286,7 +4286,7 @@ def build_page_items(
     raw_tables = index_raw_tables(raw_page)
 
     # 先完成当前页所有 ruled table overflow recovery，
-    # 再决定哪些 Stage4 text block 已被 table ownership 吸收。
+    # 再决定哪些候选文本块已归属表格。
     recovered_tables: dict[int, dict[str, Any]] = {}
     claimed_word_indices: set[int] = set()
 
@@ -4315,8 +4315,8 @@ def build_page_items(
             recovered_word_index_set(recoveries)
         )
 
-    # Stage4 v0.2.5+ 的无线框表格 candidate 已经明确记录 native word ownership。
-    # Stage5 直接接收这些二维 row/cell，不按字段名或具体 glyph 特判。
+    # 页面结构构建从 v0.2.5 起为无线框表格候选记录原生词归属。
+    # 表格恢复直接使用这些二维行列，不按字段名或字形特判。
     for candidate in gridless_candidates:
         if not isinstance(candidate, dict):
             continue
@@ -4407,8 +4407,8 @@ def build_page_items(
 
         items.append(item)
 
-    # 补充 Stage4 gridless candidates。
-    # synthetic table_index 只在当前物理页内作为稳定引用使用，负数避免与 Stage1 table index 冲突。
+    # 补充页面结构构建识别的无线框表格候选。
+    # 合成的 table_index 只在当前物理页内用作稳定引用，负数避免与原始表格索引冲突。
     for fallback_index, candidate in enumerate(gridless_candidates):
         if not isinstance(candidate, dict):
             continue
@@ -4580,10 +4580,10 @@ def build_document(
         "source_file": structure.get("source_file"),
         "page_count": len(pages),
 
-        # Stage 5.2 已封印：不再补空 cell。
+        # 页内表格恢复不补写空单元格。
         "geometry_filled_cell_count": 0,
 
-        # Stage 5.2.1：页内 table bottom overflow recovery。
+        # 恢复越过页内表格底边的内容。
         "table_boundary_overflow_recovery_count":
             len(
                 table_boundary_overflow_recoveries
@@ -4612,7 +4612,7 @@ def build_document(
         "table_boundary_overflow_recoveries":
             table_boundary_overflow_recoveries,
 
-        # Stage5 v0.4.1：Stage4 native vector checkbox 状态物化。
+        # 表格恢复 v0.4.1 将页面结构中的原生矢量复选框转换为显式状态。
         "checkbox_annotation_count": sum(
             len(item.get("checkbox_annotations", []))
             for page in pages
@@ -4632,7 +4632,7 @@ def build_document(
             }
         ),
 
-        # Stage5 v0.4.1：Stage4 无线框表格候选 materialization。
+        # 表格恢复 v0.4.1 将无线框表格候选转换为表格结构。
         "gridless_table_materialized_count": sum(
             1
             for page in pages
@@ -4654,7 +4654,7 @@ def build_document(
             }
         ),
 
-        # Stage 5.3.1：候选确认与逻辑表组。
+        # 确认候选并建立逻辑表组。
         "cross_page_table_stage4_candidate_count":
             cross_page["stage4_candidate_count"],
         "cross_page_table_supplemental_candidate_count":
@@ -4676,7 +4676,7 @@ def build_document(
         "cross_page_table_groups":
             cross_page["groups"],
 
-        # Stage 5.3.2：只判断 confirmed 边界 row 关系。
+        # 只判断已确认的跨页边界行关系。
         "cross_page_boundary_count":
             len(boundary_results),
         "cross_page_row_continuation_count":
@@ -4688,7 +4688,7 @@ def build_document(
         "cross_page_boundary_results":
             boundary_results,
 
-        # Stage 5.3.3：实际恢复后的跨页逻辑表。
+        # 输出恢复后的跨页逻辑表。
         # 原 pages 仍保留物理页结果，互不覆盖。
         "cross_page_logical_table_count":
             len(recovery["logical_tables"]),
@@ -4707,7 +4707,7 @@ def build_document(
 
 
 # =============================================================================
-# Markdown
+# 生成 Markdown
 # =============================================================================
 
 
@@ -4791,7 +4791,7 @@ def render_markdown(
 
 
 # =============================================================================
-# Main
+# 命令行入口
 # =============================================================================
 
 
@@ -4802,8 +4802,9 @@ def run_table_recovery(
     output_dir: Path,
     page_structure: dict[str, Any] | None = None,
     snapshot_pages: dict[int, dict[str, Any]] | None = None,
+    include_markdown: bool = True,
 ) -> dict[str, Any]:
-    """Run Stage 5 through the package API while preserving all artifacts."""
+    """恢复表格并写入机器结果，按需生成供人工检查的 Markdown。"""
     structure = (
         page_structure if page_structure is not None
         else load_json(Path(structure_path))
@@ -4840,14 +4841,13 @@ def run_table_recovery(
         + "\n",
         encoding="utf-8",
     )
-    (output_dir / "result.md").write_text(
-        render_markdown(document),
-        encoding="utf-8",
-    )
-    (output_dir / "logical_tables.md").write_text(
-        render_cross_page_logical_tables(
-            document["cross_page_logical_tables"]
-        ),
-        encoding="utf-8",
-    )
+    if include_markdown:
+        (output_dir / "result.md").write_text(
+            render_markdown(document),
+            encoding="utf-8",
+        )
+        (output_dir / "logical_tables.md").write_text(
+            render_cross_page_logical_tables(document["cross_page_logical_tables"]),
+            encoding="utf-8",
+        )
     return document

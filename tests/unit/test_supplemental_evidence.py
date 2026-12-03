@@ -27,6 +27,18 @@ def test_identical_text_different_region_not_deleted():
     assert all('MARKDOWN_TEXT_MATCH_WITHOUT_SPATIAL_PROOF' in b['uncertainties'] for b in out.blocks)
 
 
+def test_geometry_changes_not_deduplicated_and_empty_explicit_envelope():
+    first = candidate()
+    second = candidate(bbox=[10, 70.1, 40, 80.1], source="content/1")
+    result = validate_supplemental(
+        envelope(first, second), provider="mineru_local", page=43, markdown="",
+    )
+    assert len(result.blocks) == 2
+
+    empty = validate_supplemental(envelope(), provider="mineru_local", page=43, markdown="")
+    assert empty is not None and empty.input_count == 0 and not empty.blocks
+
+
 def test_missing_geometry_and_unknown_role():
     a=candidate();a['bbox']=None
     b=candidate();b['original_type']='alien'
@@ -99,7 +111,7 @@ def test_worker_handoff_and_normalizer_does_not_change_body_or_acceptance(tmp_pa
     assert {k:v for k,v in result.items() if k not in ('source_artifacts','supplemental_evidence')}=={k:v for k,v in old.items() if k!='source_artifacts'}
     assert _evaluate(result,task)==_evaluate(old,task)==(True,[])
     assert result['text']['content']=='Title\n\nBody text'
-    from pdffast.canonical._stage10_builder import compact_canonical
+    from pdffast.canonical._assembly import compact_canonical
     assert compact_canonical(result)==compact_canonical(old)
     # File replay consumes serialized evidence but does not alter authoritative channels.
     manifest=json.loads((tmp_path/'manifest.json').read_text())

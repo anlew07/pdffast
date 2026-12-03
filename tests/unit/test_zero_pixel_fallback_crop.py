@@ -15,6 +15,8 @@ from pdffast.fallback.planner import (
     TASK_INLINE_CONTEXT_FALLBACK,
     TASK_PAGE_FALLBACK,
     TASK_REGION_FALLBACK,
+    create_fallback_plan,
+    discard_task_inputs,
     raster_safe_region_bbox,
     render_task_inputs,
 )
@@ -99,6 +101,39 @@ def test_normal_region_bbox_remains_unchanged_and_page_path_unmodified(tmp_path)
     with Image.open(tasks[1]["input_image"]) as img:
         assert img.width > 0 and img.height > 0
     assert tasks[1]["render"] == {"renderer": "pdfplumber", "dpi": 144}
+
+
+def test_reused_output_directory_does_not_share_or_discard_another_runs_inputs(tmp_path):
+    from pdffast.quality.gate import QualityReport
+
+    pdf = blank_pdf(tmp_path / "input.pdf")
+    quality = QualityReport({
+        "stage": 8,
+        "artifact_role": "page_and_region_quality_gate_and_routing_plan",
+        "quality_gate_completed": True,
+        "source_file": "input.pdf",
+        "page_count": 1,
+        "pages": [{"page_number": 1, "gate_state": "HARD_FALLBACK"}],
+    })
+    options = {
+        "quality_report": quality,
+        "quality_gate_path": tmp_path / "quality.json",
+        "pdf_path": pdf,
+        "output_dir": tmp_path / "fallback",
+        "temporary_inputs": True,
+    }
+    first = create_fallback_plan(**options)
+    second = create_fallback_plan(**options)
+    first_image = Path(first.data["tasks"][0]["input_image"])
+    second_image = Path(second.data["tasks"][0]["input_image"])
+    tool_output = first_image.parent / "recognition.json"
+    tool_output.write_text("{}", encoding="utf-8")
+
+    assert first_image != second_image
+    discard_task_inputs(first)
+    assert not first_image.exists()
+    assert second_image.is_file()
+    assert tool_output.is_file()
 
 
 @pytest.mark.parametrize("bbox", [

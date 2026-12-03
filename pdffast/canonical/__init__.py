@@ -1,4 +1,4 @@
-"""Canonical document construction APIs."""
+"""规范文档构建接口。"""
 
 from .builder import build_document
 

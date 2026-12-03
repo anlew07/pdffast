@@ -145,10 +145,10 @@ def compare_json(
     right = normalize_json(
         json.loads(Path(candidate).read_text(encoding="utf-8")), roots
     )
-    if left == right:
+    pointer = _first_difference(left, right)
+    if not pointer:
         return ComparisonResult(True, "JSON artifacts are equal", "")
 
-    pointer = _first_difference(left, right)
     left_text = json.dumps(left, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     right_text = json.dumps(right, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     return ComparisonResult(

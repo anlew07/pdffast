@@ -4,6 +4,7 @@ import json
 import pytest
 
 from pdffast.providers.base import ProviderPreflight, ProviderTask, RawProviderResult
+from pdffast.fallback.executor import execute_provider_plan
 from pdffast.fallback.router import CapabilityPlan
 
 
@@ -135,6 +136,53 @@ def test_executor_accepts_and_escalates_by_wave(tmp_path: Path) -> None:
         (tmp_path / "selected_predictions/accept.json").read_text(encoding="utf-8")
     )
     assert selected["selected_canonical"]["text"]["content"] == "first"
+    assert selected["canonical_prediction"] == selected["attempts"][-1]["canonical"]
+
+
+def test_compact_selection_stores_one_copy_and_preserves_rejected_evidence(tmp_path: Path) -> None:
+    from pdffast.application.parser_provenance import collect_execution_statistics
+    from pdffast.fallback.executor import execute_provider_plan
+    from pdffast.fallback.policy import ProviderExecutionPlan
+
+    first, second = "rapidocr_ch_light", "mineru_local"
+    rejected = _canonical("recovered", first, "")
+    accepted = _canonical("recovered", second, "恢复后的正文")
+    terminal_rejection = _canonical("preserved", first, "", status="ERROR")
+    tasks = [_task("recovered", [first, second]), _task("preserved", [first], terminal=True)]
+    plan = ProviderExecutionPlan({"tasks": tasks, "summary": {"task_count": 2}})
+    result = execute_provider_plan(
+        execution_plan=plan,
+        provider_configs={
+            first: {"kind": "rapidocr", "runtime_enabled": True},
+            second: {"kind": "mineru_worker", "runtime_enabled": True},
+        },
+        registry=FakeRegistry({
+            first: FakeProvider(first, {"recovered": rejected, "preserved": terminal_rejection}),
+            second: FakeProvider(second, {"recovered": accepted}),
+        }),
+        normalizer=lambda raw, task, **kwargs: raw.payload,
+        output_dir=tmp_path,
+        compact_selected_predictions=True,
+    )
+
+    selected_dir = tmp_path / "selected_predictions"
+    recovered = json.loads((selected_dir / "recovered.json").read_text(encoding="utf-8"))
+    preserved = json.loads((selected_dir / "preserved.json").read_text(encoding="utf-8"))
+    assert result.selected_predictions == [recovered, preserved]
+    assert (selected_dir / "recovered.json").read_text(encoding="utf-8") == (
+        json.dumps(recovered, ensure_ascii=False, separators=(",", ":")) + "\n"
+    )
+    assert "canonical_prediction" not in recovered and "canonical_prediction" not in preserved
+    assert recovered["selected_canonical"] == accepted
+    assert recovered["attempts"][0]["canonical"] == rejected
+    assert recovered["attempts"][1]["accepted"] is True
+    assert "canonical" not in recovered["attempts"][1]
+    assert preserved["selected_canonical"] is None
+    assert preserved["attempts"][0]["canonical"] == terminal_rejection
+    stats = collect_execution_statistics(plan, result, (first, second), output_dir=tmp_path)
+    assert stats["attempted_provider_counts"] == {first: 2, second: 1}
+    assert stats["selected_provider_counts"] == {second: 1}
+    assert stats["terminal_preserve_count"] == 1
 
 
 def test_executor_applies_terminal_or_pipeline_failure(tmp_path: Path) -> None:
@@ -383,3 +431,233 @@ def test_object_executor_preserves_escalation_and_unresolved_terminal(tmp_path: 
     assert result.selected_predictions[1]["terminal_fallback_action"] == "PRESERVE_SOURCE_REGION_UNRESOLVED"
     assert first.initialized == first.closed == 1
     assert second.initialized == second.closed == 1
+
+@pytest.mark.parametrize("phase", ["already-expired", "preflight", "initialize", "execute", "normalize"])
+def test_execution_deadline_stops_further_dispatch_even_for_allowed_terminal_tasks(
+    tmp_path: Path, monkeypatch, phase: str,
+) -> None:
+    from pdffast.errors import ProviderExecutionError
+    from pdffast.fallback import executor
+    from pdffast.fallback.policy import ProviderExecutionPlan
+
+    name = "rapidocr_ch_light"
+    now = 5.0 if phase == "already-expired" else 0.0
+    events = []
+
+    def advance_after(boundary):
+        nonlocal now
+        events.append(boundary)
+        if phase == boundary:
+            now = 5.0
+
+    class DeadlineProvider(FakeProvider):
+        def set_deadline(self, value):
+            assert value == 5.0
+
+        def preflight(self):
+            advance_after("preflight")
+            return super().preflight()
+
+        def initialize(self):
+            advance_after("initialize")
+            super().initialize()
+
+        def execute(self, task):
+            assert task.deadline == 5.0
+            advance_after("execute")
+            return super().execute(task)
+
+    provider = DeadlineProvider(name, {
+        "first": _canonical("first", name, "正文"),
+        "second": _canonical("second", name, "正文"),
+    })
+
+    def normalize(raw, task, **kwargs):
+        advance_after("normalize")
+        return raw.payload
+
+    monkeypatch.setattr(executor, "monotonic", lambda: now, raising=False)
+    from pdffast.errors import ExecutionTimeoutError
+
+    with pytest.raises(ExecutionTimeoutError, match="运行时限"):
+        executor.execute_provider_plan(
+            execution_plan=ProviderExecutionPlan({"tasks": [
+                _task("first", [name], terminal=True),
+                _task("second", [name], terminal=True),
+            ]}),
+            provider_configs={name: {"kind": "rapidocr", "runtime_enabled": True}},
+            registry=FakeRegistry({name: provider}),
+            normalizer=normalize,
+            output_dir=tmp_path,
+            deadline=5.0,
+        )
+
+    stages = ["preflight", "initialize", "execute", "normalize"]
+    assert events == (stages[:stages.index(phase) + 1] if phase in stages else [])
+    assert provider.calls == (["first"] if phase in {"execute", "normalize"} else [])
+    assert provider.closed == (0 if phase == "already-expired" else 1)
+    assert not (tmp_path / "production_execution_manifest.json").exists()
+
+
+def test_execution_deadline_preserves_normal_terminal_policy_within_budget(tmp_path: Path, monkeypatch) -> None:
+    from pdffast.fallback import executor
+    from pdffast.fallback.policy import ProviderExecutionPlan
+
+    name = "rapidocr_ch_light"
+    provider = FakeProvider(name, {"region": _canonical("region", name, "", status="ERROR")})
+    monkeypatch.setattr(executor, "monotonic", lambda: 0.0, raising=False)
+
+    result = executor.execute_provider_plan(
+        execution_plan=ProviderExecutionPlan({"tasks": [_task("region", [name], terminal=True)]}),
+        provider_configs={name: {"kind": "rapidocr", "runtime_enabled": True}},
+        registry=FakeRegistry({name: provider}),
+        normalizer=lambda raw, task, **kwargs: raw.payload,
+        output_dir=tmp_path,
+        deadline=5.0,
+    )
+
+    assert result.manifest["summary"]["terminal_preserve_count"] == 1
+    assert result.manifest["summary"]["pipeline_failure_count"] == 0
+    assert result.selected_predictions[0]["terminal_fallback_applied"] is True
+    assert len(result.selected_predictions[0]["attempts"]) == 1
+
+
+@pytest.mark.parametrize("duration", [0, -1, float("nan"), float("inf"), True, "5", None, 10**500])
+def test_parser_rejects_invalid_wall_seconds(duration) -> None:
+    from pdffast import PDFFastParser
+    from pdffast.config import ParserConfig
+    from pdffast.errors import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="max_wall_seconds"):
+        ParserConfig(max_wall_seconds=duration)
+    with pytest.raises(ConfigurationError, match="max_wall_seconds"):
+        PDFFastParser(max_wall_seconds=duration)._resolved_config()
+
+
+def test_explicit_parser_config_owns_wall_seconds() -> None:
+    from pdffast import PDFFastParser
+    from pdffast.config import ParserConfig
+
+    assert PDFFastParser()._resolved_config().max_wall_seconds == 1800.0
+    assert PDFFastParser(max_wall_seconds=5)._resolved_config().max_wall_seconds == 5
+    parser = PDFFastParser(config=ParserConfig(max_wall_seconds=10), max_wall_seconds=5)
+    assert parser._resolved_config().max_wall_seconds == 10
+
+
+@pytest.mark.parametrize("phase", ["create", "preflight", "initialize"])
+def test_ordinary_startup_failure_advances_chain_without_retrying_startup(tmp_path, phase):
+    from pdffast.fallback.policy import ProviderExecutionPlan
+
+    first, second = "rapidocr_ch_light", "mineru_local"
+    tasks = [_task(task, [first, second]) for task in ("first", "second")]
+
+    class Unavailable(FakeProvider):
+        def preflight(self):
+            if phase == "preflight":
+                return ProviderPreflight(provider=self.name, available=False, detail="fixture")
+            return super().preflight()
+
+        def initialize(self):
+            if phase == "initialize":
+                raise RuntimeError("fixture init failure")
+            super().initialize()
+
+    failed = Unavailable(first, {})
+    healthy = FakeProvider(second, {task["task_id"]: _canonical(task["task_id"], second, "恢复正文") for task in tasks})
+    calls = []
+
+    class Registry(FakeRegistry):
+        def create(self, name, config):
+            calls.append(name)
+            if name == first and phase == "create":
+                raise ImportError("fixture import failure")
+            return super().create(name, config)
+
+    result = execute_provider_plan(
+        execution_plan=ProviderExecutionPlan({"tasks": tasks}),
+        provider_configs={first: {"runtime_enabled": True, "kind": "rapidocr"},
+                          second: {"runtime_enabled": True, "kind": "mineru_worker"}},
+        registry=Registry({first: failed, second: healthy}),
+        normalizer=lambda raw, *args, **kwargs: raw.payload,
+        output_dir=tmp_path,
+    )
+    assert calls == [first, second]
+    assert failed.closed == int(phase != "create") and not failed.calls
+    assert result.manifest["summary"]["selected_provider_counts"] == {second: 2}
+    for prediction in result.selected_predictions:
+        assert prediction["attempts"][0]["escalation_triggers"] == ["PROVIDER_STARTUP_FAILED"]
+
+
+def test_ten_candidates_can_reach_terminal_preservation(tmp_path):
+    from pdffast.fallback.policy import ProviderExecutionPlan
+
+    providers = {
+        name: FakeProvider(name, {"region": _canonical("region", name, "", status="ERROR")})
+        for name in [f"fixture_{i}" for i in range(10)]
+    }
+
+    class Registry(FakeRegistry):
+        def supports(self, name, kind):
+            return name in self.providers
+
+    result = execute_provider_plan(
+        execution_plan=ProviderExecutionPlan({"tasks": [_task("region", list(providers), terminal=True)]}),
+        provider_configs={name: {"kind": "rapidocr", "runtime_enabled": True} for name in providers},
+        registry=Registry(providers),
+        normalizer=lambda raw, *args, **kwargs: raw.payload,
+        output_dir=tmp_path,
+    )
+    prediction = result.selected_predictions[0]
+    assert len(prediction["attempts"]) == 10
+    assert prediction["terminal_fallback_applied"] is True
+
+
+def test_input_is_prepared_at_dispatch_after_validation_and_only_once_per_task(tmp_path):
+    from pdffast.fallback.policy import ProviderExecutionPlan
+
+    first, second = "rapidocr_ch_light", "mineru_local"
+    events = []
+    inputs = {}
+
+    class ProviderWithInput(FakeProvider):
+        def execute(self, task):
+            events.append(("execute", self.name, task.task_id))
+            assert inputs[task.task_id].is_file()
+            return super().execute(task)
+
+    def materialize(task_id):
+        events.append(("render", task_id))
+        path = tmp_path / f"{task_id}.png"
+        assert not path.exists()
+        path.touch()
+        inputs[task_id] = path
+
+    tasks = [_task(name, [first, second]) for name in ("one", "two")]
+    for task in tasks:
+        task["input_image"] = str(tmp_path / f"{task['task_id']}.png")
+    plan = ProviderExecutionPlan({"tasks": tasks})
+    registry = FakeRegistry({
+        first: ProviderWithInput(first, {
+            "one": _canonical("one", first, "", status="ERROR"),
+            "two": _canonical("two", first, "正文"),
+        }),
+        second: ProviderWithInput(second, {"one": _canonical("one", second, "补充正文")}),
+    })
+    configs = {first: {"kind": "rapidocr", "runtime_enabled": True},
+               second: {"kind": "mineru_worker", "runtime_enabled": True}}
+    with pytest.raises(ValueError):
+        execute_provider_plan(
+            execution_plan=plan, provider_configs={first: configs[first]}, registry=registry,
+            normalizer=lambda raw, *args, **kwargs: raw.payload, output_dir=tmp_path,
+            materialize_input=materialize,
+        )
+    assert not events
+    execute_provider_plan(
+        execution_plan=plan, provider_configs=configs, registry=registry,
+        normalizer=lambda raw, *args, **kwargs: raw.payload, output_dir=tmp_path,
+        materialize_input=materialize,
+    )
+    assert events == [
+        ("render", "one"), ("execute", first, "one"), ("render", "two"), ("execute", first, "two"),
+        ("execute", second, "one"),
+    ]

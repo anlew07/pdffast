@@ -1,4 +1,4 @@
-"""Add confirmed document coverage as an independent Canonical dimension."""
+"""将已确认的文档覆盖范围作为规范文档的独立维度发布。"""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def resolve_document_units_from_artifacts(
     native_structure: Mapping[str, Any] | None = None,
     native_flow: Mapping[str, Any] | None = None,
 ) -> tuple[tuple[DocumentCoverageResult, ...], tuple[DocumentAnchorAdmissionDecision, ...]]:
-    """Derive admitted document coverage from the existing, read-only evidence chain."""
+    """从现有的只读证据链推导可接纳的文档覆盖范围。"""
     native_structure = native_structure if native_structure is not None else json.loads(Path(native_structure_path).read_text(encoding="utf-8"))
     native_flow = native_flow if native_flow is not None else json.loads(Path(native_flow_path).read_text(encoding="utf-8"))
     if (selected_index is None) != (selected_predictions is None):
@@ -42,6 +42,7 @@ def resolve_document_units_from_artifacts(
     if selected_index is None:
         headings = diagnose_recovered_heading_candidates(
             native_flow_path, selected_index_path, selected_predictions_dir,
+            native_flow=native_flow, include_diagnostics=False,
         )
     else:
         references = {
@@ -49,13 +50,16 @@ def resolve_document_units_from_artifacts(
             for item in selected_index["items"]
         }
         headings = extract_recovered_heading_candidates(
-            native_flow, selected_predictions, prediction_references=references,
+            native_flow, selected_predictions, prediction_references=references, include_diagnostics=False,
         )
-    proposals = adjudicate_recovered_heading_candidates(headings.candidates, native_flow=native_flow)
+    proposals = adjudicate_recovered_heading_candidates(
+        headings.candidates, native_flow=native_flow, include_judgments=False,
+    )
     preview = preview_reconciled_structure(native_structure, proposals.proposals)
     admissions = admit_recovered_document_anchors(preview, proposals.proposals, headings.candidates)
     units = create_document_units(preview, admissions=admissions)
-    relations = decide_page_relations(preview)
+    has_confirmed_anchor = any(unit.anchor_status == "ANCHOR_CONFIRMED" for unit in units)
+    relations = decide_page_relations(preview) if has_confirmed_anchor else ()
     coverage = resolve_document_coverages(units, relations, page_count=int(native_structure["page_count"]))
     return coverage, admissions
 
@@ -65,7 +69,7 @@ def with_document_units(
     coverage: Iterable[DocumentCoverageResult],
     admissions: Iterable[DocumentAnchorAdmissionDecision],
 ) -> dict[str, Any]:
-    """Publish only admitted, covered units; preserve all existing content fields."""
+    """仅发布已接纳且有覆盖的单元，保留现有内容字段。"""
     admitted = {
         item.anchor_ref: item for item in admissions
         if item.status == "ANCHOR_CONFIRMED" and item.anchor_ref
@@ -106,7 +110,7 @@ def with_document_units(
 
 
 def validate_document_units(canonical: Mapping[str, Any]) -> None:
-    """Validate the additive document-unit shape without assigning ownership."""
+    """验证新增的文档单元结构，不推断内容归属。"""
     if canonical.get("schema_version") != DOCUMENT_UNIT_SCHEMA_VERSION:
         raise ValueError("document_units require Canonical schema 1.1")
     items = canonical.get("document_units")

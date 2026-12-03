@@ -1,128 +1,53 @@
-# PDFFast V3 快速上手
+# PDFFast 快速上手
 
-## 前置条件
+## 1. 准备环境
 
-- Python 3.12+；
-- 从仓库根目录运行；
-- 使用仓库 `uv.lock` 管理主环境依赖；
-- 需要 Provider 增强或锁定生产 Profile 时，准备相应 Runtime 和模型资产；
-- 输入 PDF 是调用进程可读取的本地文件。
-
-开发与服务依赖：
+安装 Python 3.12+ 和 `uv`。从 PDFFast 源码根目录执行：
 
 ```bash
-uv sync --locked --extra dev --extra service
+uv sync --locked
 ```
 
-若主环境要运行 RapidOCR / PaddleOCR：
+把一份文本可选中的本地 PDF 放在当前目录，命名为 `document.pdf`。这种 PDF 适合先确认基本链路。扫描件和需要模型恢复的页面见下面的 Provider 配置说明。
+
+## 2. 解析一份 PDF
 
 ```bash
-uv sync --locked --extra dev --extra service --extra runtime-main
+uv run python -m scripts.run_pipeline ./document.pdf \
+  --output-root ./outputs \
+  --run-id demo-cli
 ```
 
-Docling、MinerU、Marker Worker 环境由 `runtimes/<provider>/pyproject.toml` 和各自
-`uv.lock` 管理。Indra 的安装与模型冻结步骤见
-[Provider Runtime 环境说明](PROVIDER_RUNTIME_ENVIRONMENTS.md)。
+成功时，终端显示 `Status: PASS` 以及产物路径。省略 `--run-id` 时，CLI 会自动生成标识。
 
-## 最小调用
+```text
+outputs/demo-cli/result/
+  document.md       Markdown 正文
+  document.json     结构化文档
+  audit.json        结构、来源与渲染检查
+  manifest.json     本次结果索引及输入身份
+```
+
+## 3. 在 Python 中读取结果
 
 ```python
 from pathlib import Path
 
 from pdffast import PDFFastParser
 
-project_root = Path.cwd()
-parser = PDFFastParser(
-    project_root=project_root,
-    output_root=project_root / "outputs",
-    output_mode="minimal",
-)
-
-result = parser.parse(
-    Path("./合同.pdf"),
-    run_id="contract_001",
-)
+parser = PDFFastParser(output_root=Path("./outputs"))
+result = parser.parse(Path("./document.pdf"), run_id="demo-python")
 
 markdown = result.markdown
-canonical = result.canonical
+document = result.canonical
 audit = result.audit
 result_dir = result.artifacts["result_dir"]
 ```
 
-`project_root` 应显式指向当前 V3 checkout。Provider 相对解释器路径由该根目录解析；
-不要依赖个人机器的绝对路径、其他 checkout 或旧虚拟环境。
+默认使用包内配置。要使用当前源码目录的 `configs/`，从该目录运行并传入 `project_root=Path.cwd()`。每个并行任务使用自己的 `run_id`。
 
-## 正式结果
+## 4. 配置工具或选择其他入口
 
-调用方通常只需使用：
-
-- `result.markdown`：已渲染 Markdown；
-- `result.canonical`：Canonical 对应的 Python 字典；
-- `result.audit`：结构、来源和渲染边界审计；
-- `result.artifacts`：稳定结果文件路径。
-
-正式结果位于：
-
-```text
-outputs/<run_id>/result/
-  document.json
-  document.md
-  audit.json
-  manifest.json
-```
-
-过程 JSON、Provider 原始输出和诊断事件用于审计、排障及回放，不是同一次 V3 解析的内部
-数据总线。正常接入不要从上一次运行的 Stage 目录读取输入，也不要把历史 Benchmark 输出
-当作当前任务的输入。
-
-## CLI
-
-```bash
-uv run python scripts/run_pipeline.py ./合同.pdf \
-  --project-root "$PWD" \
-  --output-root ./outputs
-```
-
-需要使用生产 Profile 时显式指定：
-
-```bash
-uv run python scripts/run_pipeline.py ./合同.pdf \
-  --project-root "$PWD" \
-  --provider-profile configs/profiles/production.indra-triple.json
-```
-
-Profile 与自定义 Provider 配置不能同时指定。Profile、Provider 配置、模型资产身份和预检
-失败时应停止执行，不要通过默认配置或旧运行产物绕过。
-
-## Embedded JSON 回执
-
-先按 [Provider Runtime 环境说明](PROVIDER_RUNTIME_ENVIRONMENTS.md)冻结已批准的模型资产并通过预检。以下示例从本地文件计算期望摘要，创建新的私有输出目录并传入唯一 run ID。
-
-```bash
-pdf=./合同.pdf
-output_root=$(mktemp -d)
-run_id=$(.venv/bin/python -c 'from uuid import uuid4; print(uuid4().hex)')
-expected_sha256=$(.venv/bin/python - "$pdf" <<'PY'
-import hashlib
-import sys
-from pathlib import Path
-
-with Path(sys.argv[1]).open("rb") as stream:
-    print(hashlib.file_digest(stream, "sha256").hexdigest())
-PY
-)
-
-.venv/bin/python -m scripts.run_pipeline "$pdf" \
-  --project-root "$PWD" \
-  --provider-profile "$PWD/configs/profiles/production.indra-triple.json" \
-  --output-root "$output_root" \
-  --run-id "$run_id" \
-  --expected-input-sha256 "$expected_sha256"
-```
-
-CLI 的 stdout 为版本化 JSON 回执。Python 调用使用锁定 Profile 和 `parse_request()`。JudgeAI 要求完整成功并通过独立验签后才送交评审。字段和退出码见 [JudgeAI Embedded 接入合同](integration/JUDGEAI_EMBEDDED_EXECUTION_CONTRACT_V1.md)。
-
-## 输出模式
-
-`minimal`、`diagnostic` 和 `full` 的区别见[输出模式说明](OUTPUT_MODES_ZH.md)。
-输出模式影响公开诊断路径范围，不改变 Provider 选择或解析内容。
+- 扫描件和复杂版面需要补解析时，按 [Provider 运行环境](PROVIDER_RUNTIME_ENVIRONMENTS.md) 安装所需依赖与模型，再参照 [配置说明](../configs/README.md) 配置候选工具。
+- 自定义配置文件使用 CLI 的 `--provider-config` 或 Python 的 `provider_config_path`。需要增加解析引擎时，见 [Provider 插件接入](PROVIDER_PLUGINS_ZH.md)。
+- 启动独立 HTTP 服务，见 [Python 与 HTTP 接入](INTEGRATION_ZH.md)。需要诊断日志时，见 [输出模式](OUTPUT_MODES_ZH.md) 和 [常见问题排查](TROUBLESHOOTING_ZH.md)。

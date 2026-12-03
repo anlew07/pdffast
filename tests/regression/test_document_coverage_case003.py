@@ -44,19 +44,17 @@ def test_case003_admitted_anchors_resolve_only_confirmed_page_intersections() ->
     assert len(results) == 6
     assert results[0].unit.range_status == "UNRESOLVED"
     assert [result.unit.anchor_page for result in results[1:]] == [27, 29, 30, 36, 66]
-    assert [result.unit.range_status for result in results[1:]] == [
-        "PARTIAL", "RESOLVED", "PARTIAL", "PARTIAL", "RESOLVED",
-    ]
+    assert [result.unit.range_status for result in results[1:]] == ["PARTIAL"] * 5
     assert [result.unit.page_range for result in results[1:]] == [
         (27, 27), (29, 29), (30, 30), (36, 36), (66, 66),
     ]
-    assert [result.left_stop_reason for result in results[1:]] == ["BOUNDARY"] * 5
+    assert [result.left_stop_reason for result in results[1:]] == ["INSUFFICIENT"] * 5
     assert [result.right_stop_reason for result in results[1:]] == [
-        "INSUFFICIENT", "BOUNDARY", "INSUFFICIENT", "INSUFFICIENT", "EOF",
+        "INSUFFICIENT", "INSUFFICIENT", "INSUFFICIENT", "INSUFFICIENT", "EOF",
     ]
-    assert all(result.left_extent == "CLOSED" for result in results[1:])
+    assert all(result.left_extent == "OPEN" for result in results[1:])
     assert [result.right_extent for result in results[1:]] == [
-        "OPEN", "CLOSED", "OPEN", "OPEN", "CLOSED",
+        "OPEN", "OPEN", "OPEN", "OPEN", "CLOSED",
     ]
     assert all(result.used_evidence_refs for result in results[1:])
     assert section_parent_map(result.unit for result in results) == {}

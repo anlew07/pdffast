@@ -1,6 +1,6 @@
 # PDFFast Embedded Execution Contract V1
 
-> Embedded V1 已发布到 `main`。本规范覆盖本地 Python 和 Embedded CLI。[JudgeAI 接入合同](../integration/JUDGEAI_EMBEDDED_EXECUTION_CONTRACT_V1.md)提供调用和验签操作，[真实 PDF 验收](../../B06-A5_REAL_PDF_ACCEPTANCE.md)记录发布前的实测证据。
+> Embedded V1 已发布到 `main`。本规范覆盖本地 Python 和 Embedded CLI。[JudgeAI 接入合同](../integration/JUDGEAI_EMBEDDED_EXECUTION_CONTRACT_V1.md)提供调用和验签操作，[真实 PDF 验收](../reviews/B06-A5_REAL_PDF_ACCEPTANCE.md)记录发布前的实测证据。
 
 ## 1. 合同范围
 
@@ -148,6 +148,7 @@ Python 调用的执行失败由类型化异常表达，调用方可用 `to_contr
 - 路径使用相对于本次 run 目录的 POSIX 路径；不得包含 run 目录之外的路径、符号链接逃逸或任意绝对路径。
 - 对 JudgeAI 实际接收的最终文档、Markdown、Audit，以及关键执行证据文件生成 SHA-256 和字节数。
 - 任务级 `selected_predictions/*.json` 是 fallback/attempts 的细粒度证据，应纳入可验证清单；每个 `selected_prediction` artifact 同时携带 `task_id`，JudgeAI 应按 `task_id` 与 `selected_prediction_index.items` 关联。
+- 逐任务文件用 `selected_canonical` 保存选中的规范结果。最小模式可省略接受尝试中的重复 `canonical` 字段，读取时使用 `selected_canonical`。失败尝试仍记录自身的 `canonical`。详细模式和历史文件可包含这些重复字段。
 - 现有 `selected_prediction_index` 内部的 `selected_prediction` 字段是历史绝对路径。为保持旧执行产物兼容，PDFFast 本阶段不改写它；JudgeAI 不应直接信任/跟随该绝对路径，而应使用 Execution Contract 的 run-relative artifact 路径，并验证其 SHA-256、字节数和根目录边界。
 - `result/manifest.json` 是根合同文件本身，不在自己的 artifacts 列表中计算自身摘要，避免循环摘要。消费者可以在读取后独立计算该文件的 SHA-256 并持久化。
 - `provider_runtime` 应复用当次 Preflight 的实际 runtime identity（包版本、模型 revision/资产验证信息）；实际使用哪些 Provider 仍以 attempted/selected 计数为准。
@@ -210,4 +211,4 @@ review_task_id
 
 `scripts/verify_production_governance.py` 独立核对 Schema、根 Manifest、Provenance、Provider Manifest 和实际策略，重新计算产物 SHA-256 及字节数，并校验 run-relative 路径、任务 ID、尝试顺序和 batch history。完整交付要求输入和产物身份一致、Audit 通过、状态为 `SUCCESS`。
 
-当前实现的合同、产物篡改、异常和受管恢复边界由本地测试覆盖。[B06-A5](../../B06-A5_REAL_PDF_ACCEPTANCE.md)记录五份文件的输入核验及一份代表样本的真实 Embedded 解析。部署时仍需对目标机器、锁定提交与业务适配器验收。
+当前实现的合同、产物篡改、异常和受管恢复边界由本地测试覆盖。[B06-A5](../reviews/B06-A5_REAL_PDF_ACCEPTANCE.md)记录五份文件的输入核验及一份代表样本的真实 Embedded 解析。部署时仍需对目标机器、锁定提交与业务适配器验收。

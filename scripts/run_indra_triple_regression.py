@@ -18,6 +18,17 @@ from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
 
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pdffast.application.parser_provenance import collect_execution_statistics
+from pdffast.config import validate_max_wall_seconds
+from pdffast.fallback.executor import ProviderExecutionResult
+from pdffast.fallback.policy import ProviderExecutionPlan
+from pdffast.fallback.predictions import resolve_attempt_canonicals
+from pdffast.pipeline.artifacts import ArtifactPaths
+from scripts._acceptance_child import DEFAULT_TIMEOUT_SECONDS, TIMEOUT_EXIT_CODE, run_acceptance_child
+
 DEFAULT_CASES = ("case_001", "case_003", "case_004", "case_005")
 ALL_CASES = ("case_001", "case_002", "case_003", "case_004", "case_005")
 DEFAULT_PDF_DIR = Path("benchmark/samples/real")
@@ -39,13 +50,21 @@ def load_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def inspect_run(run_dir: Path, case_id: str, pdf: Path, code: int, seconds: float) -> dict:
+def inspect_run(
+    run_dir: Path, case_id: str, pdf: Path, code: int, seconds: float, *,
+    profile_sha256: str | None = None, provider_config_sha256: str | None = None,
+) -> dict:
     """Report evidence and machine status; manual accuracy remains pending."""
+    run_dir = run_dir.resolve()
+    artifacts = ArtifactPaths.for_run(run_dir)
     paths = {
-        "markdown": run_dir / "result/document.md",
-        "canonical": run_dir / "result/document.json",
-        "audit": run_dir / "result/audit.json",
-        "provider_manifest": run_dir / "09_8_production_fallback/production_execution_manifest.json",
+        "markdown": artifacts.result.document_md,
+        "canonical": artifacts.result.document_json,
+        "audit": artifacts.result.audit_json,
+        "result_manifest": artifacts.result.manifest_json,
+        "provider_manifest": artifacts.providers.production_manifest,
+        "selected_index": artifacts.providers.selected_index,
+        "execution_plan": artifacts.observability.execution_plan,
         "log": (run_dir / "console.log" if (run_dir / "console.log").is_file()
                 else run_dir / "smoke_console.log"),
     }
@@ -53,7 +72,9 @@ def inspect_run(run_dir: Path, case_id: str, pdf: Path, code: int, seconds: floa
         "case_id": case_id, "pdf": str(pdf), "pdf_sha256": sha256(pdf) if pdf.is_file() else None,
         "exit_code": code, "duration_seconds": round(seconds, 2),
         "artifacts": {k: str(v) for k, v in paths.items()},
-        "missing_artifacts": [k for k in ("markdown", "canonical", "audit") if not paths[k].is_file()],
+        "missing_artifacts": [name for name, path in paths.items() if name != "log" and not path.is_file()],
+        "execution_evidence_verified": False,
+        "timed_out": code == TIMEOUT_EXIT_CODE,
         "audit_pass": None, "audit_errors": [], "audit_warnings": [],
         "provider_summary_status": "NOT_AVAILABLE", "provider_summary": None,
         "rejection_counts": {}, "machine_code_guard_counts": {},
@@ -78,19 +99,17 @@ def inspect_run(run_dir: Path, case_id: str, pdf: Path, code: int, seconds: floa
             record["provider_summary_status"] = "AVAILABLE"
             record["provider_summary"] = manifest["summary"]
         rejected, guards = Counter(), Counter()
-        folder = run_dir / "09_8_production_fallback/selected_predictions"
+        predictions = []
+        folder = artifacts.providers.selected_dir
         for selected_file in sorted(folder.glob("*.json")):
             selected = load_json(selected_file)
             if not isinstance(selected, dict):
-                continue
+                raise ValueError(f"invalid selected prediction: {selected_file.name}")
+            predictions.append(selected)
+            canonicals = resolve_attempt_canonicals(selected)
             record["prediction_files_inspected"] += 1
-            for attempt in selected.get("attempts") or []:
-                if not isinstance(attempt, dict):
-                    continue
-                provider = str(attempt.get("provider") or "UNKNOWN")
-                canonical = attempt.get("canonical") or {}
-                if not isinstance(canonical, dict):
-                    canonical = {}
+            for attempt, canonical in zip(selected["attempts"], canonicals, strict=True):
+                provider = attempt["provider"]
                 text_obj = canonical.get("text") or {}
                 text = text_obj.get("content") if isinstance(text_obj, dict) else None
                 if provider == "indra_local" and isinstance(text, str) and not text.strip():
@@ -107,11 +126,38 @@ def inspect_run(run_dir: Path, case_id: str, pdf: Path, code: int, seconds: floa
                         # Never copy uncertain barcode numbers into reports.
         record["rejection_counts"] = dict(sorted(rejected.items()))
         record["machine_code_guard_counts"] = dict(sorted(guards.items()))
-    except (OSError, ValueError, TypeError, UnicodeError) as exc:
+        if not record["missing_artifacts"] and record["audit_pass"] is True and code == 0:
+            receipt = load_json(paths["result_manifest"])
+            provenance = receipt["parser_provenance"]
+            expected_outputs = {
+                "document": str(paths["canonical"]),
+                "markdown": str(paths["markdown"]),
+                "audit": str(paths["audit"]),
+            }
+            if (
+                receipt["run_id"] != run_dir.name or receipt["result"] != expected_outputs
+                or not record["pdf_sha256"] or receipt["input"]["sha256"] != record["pdf_sha256"]
+                or not provenance["audit_passed"] is True or not provenance["outputs_written"] is True
+                or provenance.get("profile_locked") is not True or provenance.get("preflight_status") != "PASS"
+                or profile_sha256 is not None and provenance.get("profile_sha256") != profile_sha256
+                or provider_config_sha256 is not None and provenance.get("providers_config_sha256") != provider_config_sha256
+            ):
+                raise ValueError("发布清单与本次输入、输出或锁定配置不匹配")
+
+            actual = collect_execution_statistics(
+                ProviderExecutionPlan(load_json(paths["execution_plan"])),
+                ProviderExecutionResult(manifest, load_json(paths["selected_index"]), predictions),
+                tuple(provenance["allowed_providers"]),
+                output_dir=artifacts.providers.execution_dir,
+            )
+            if actual["pipeline_failure_count"] or any(provenance.get(key) != value for key, value in actual.items()):
+                raise ValueError("Provider 执行记录与发布清单不匹配")
+            record["execution_evidence_verified"] = True
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, UnicodeError) as exc:
         record["evidence_error"] = f"{type(exc).__name__}: {exc}"
     record["machine_status"] = (
         "PASS" if code == 0 and record["audit_pass"] is True
-        and not record["missing_artifacts"] and not record.get("evidence_error")
+        and record["execution_evidence_verified"]
         else "FAIL"
     )
     record["final_acceptance"] = (
@@ -175,7 +221,7 @@ def save_report(batch: dict, folder: Path) -> None:
         ]
     lines += [
         "## 验收边界", "",
-        "机器 PASS 只证明解析产物存在且结构审计通过，不证明 OCR 文字或条形码值正确。",
+        "机器 PASS 表示结果已发布、通过结构审计，且运行记录与发布清单一致。OCR 文字和条形码仍需人工复核。",
         "OCR 数字与已验证条码解码值必须区分；冲突编号应抑制并保留图像证据。",
         "case_001 第 22 页中文标识必须人工核对。",
     ]
@@ -184,7 +230,9 @@ def save_report(batch: dict, folder: Path) -> None:
 
 def run_batch(root: Path, pdf_dir: Path, output_root: Path,
               cases: tuple[str, ...] = DEFAULT_CASES,
-              *, case_002_existing: Path | None = None) -> tuple[dict, Path]:
+              *, case_002_existing: Path | None = None,
+              timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS) -> tuple[dict, Path]:
+    validate_max_wall_seconds(timeout_seconds)
     root, pdf_dir, output_root = root.resolve(), pdf_dir.resolve(), output_root.resolve()
     profile, config = root / PROFILE, root / CONFIG
     py, entry = root / ".venv/bin/python", root / "scripts/run_pipeline.py"
@@ -235,13 +283,21 @@ def run_batch(root: Path, pdf_dir: Path, output_root: Path,
         started = time.monotonic()
         try:
             with log_path.open("w", encoding="utf-8") as log:
-                exitcode = subprocess.run(cmd, cwd=root, stdout=log,
-                                          stderr=subprocess.STDOUT, check=False).returncode
+                exitcode = run_acceptance_child(
+                    cmd, cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=timeout_seconds,
+                )
+        except subprocess.TimeoutExpired:
+            exitcode = TIMEOUT_EXIT_CODE
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write(f"验收子进程超过时限：{timeout_seconds} 秒\n")
         except OSError as exc:
             exitcode = 127
             log_path.write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
         elapsed = time.monotonic() - started
-        row = inspect_run(target, case, pdf, exitcode, elapsed)
+        row = inspect_run(
+            target, case, pdf, exitcode, elapsed,
+            profile_sha256=batch["profile_sha256"], provider_config_sha256=batch["provider_config_sha256"],
+        )
         row["artifacts"]["log"] = str(log_path)
         row["source"] = "NEW_RUN"
         batch["cases"].append(row)
@@ -277,6 +333,7 @@ def main() -> int:
     parser.add_argument("--pdf-dir", type=Path, default=DEFAULT_PDF_DIR,
                         help="PDF source directory (default: <project-root>/benchmark/samples/real)")
     parser.add_argument("--output-root", type=Path, default=Path("outputs/indra_triple_regression"))
+    parser.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     parser.add_argument("--all", action="store_true", help="Run all five PDFs including case_002")
     parser.add_argument("--case-002-existing", type=Path,
                         help="Include old case_002 for reference, without rerunning it")
@@ -286,7 +343,7 @@ def main() -> int:
     out = args.output_root if args.output_root.is_absolute() else root / args.output_root
     try:
         batch, _ = run_batch(root, pdf_dir, out, ALL_CASES if args.all else DEFAULT_CASES,
-                             case_002_existing=args.case_002_existing)
+                             case_002_existing=args.case_002_existing, timeout_seconds=args.timeout_seconds)
     except (FileNotFoundError, ValueError) as exc:
         parser.error(str(exc))
     return 0 if batch["status"] == "COMPLETED" else 2

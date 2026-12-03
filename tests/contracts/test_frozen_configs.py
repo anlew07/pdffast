@@ -54,3 +54,14 @@ def test_provider_registry_contains_exact_approved_scope() -> None:
     assert registry["providers"]["marker_local"]["env"]["HOME"] == (
         "${HOME}/Library/Caches/pdffast/marker-workers/${PDFFAST_WORKER_ID}"
     )
+
+
+def test_bundle_matches_checkout_for_shared_provider_definitions_and_frozen_routing() -> None:
+    config = Path("configs")
+    resource = Path("pdffast/resources/configs")
+    frozen = Path("frozen/stage9_route_candidates_prod_v001.json")
+    assert (config / frozen).read_bytes() == (resource / frozen).read_bytes()
+
+    checkout = json.loads((config / "providers.json").read_bytes())["providers"]
+    bundled = json.loads((resource / "providers.json").read_bytes())["providers"]
+    assert {name: checkout[name] for name in bundled} == bundled

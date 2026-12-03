@@ -17,14 +17,18 @@ def test_input_fingerprint_saved_before_pipeline_even_on_failure(tmp_path, monke
         metadata = context.input_metadata
         assert metadata["sha256"] == hashlib.sha256(payload).hexdigest()
         assert metadata["byte_size"] == len(payload)
-        saved = json.loads(context.artifacts.result.manifest_json.read_text())
+        assert not context.artifacts.result.manifest_json.exists()
+        saved = json.loads(context.artifacts.result.audit_json.read_text())
+        assert saved["status"] == "NOT_RUN"
         assert saved["input"] == metadata
         assert saved["run_id"] == "fingerprint"
         raise RuntimeError("pipeline failed")
     monkeypatch.setattr("pdffast.application.parse_service.run_core_pipeline", fail)
     with pytest.raises(RuntimeError, match="pipeline failed"):
         ParseService(ParserConfig(output_root=tmp_path / "out")).parse(pdf, run_id="fingerprint")
-    assert (tmp_path / "out/fingerprint/result/manifest.json").is_file()
+    result = tmp_path / "out/fingerprint/result"
+    assert not (result / "manifest.json").exists()
+    assert (result / "audit.json").is_file()
 
 
 def test_missing_input_has_explicit_unknown_size(tmp_path, monkeypatch):
@@ -44,8 +48,9 @@ def test_fingerprint_survives_configuration_failure(tmp_path):
     pdf.write_bytes(b"%PDF-source")
     with pytest.raises(ConfigurationError):
         ParseService(ParserConfig(project_root=tmp_path / "no-config", output_root=tmp_path / "out")).parse(pdf, run_id="bad-config")
-    manifest = ArtifactPaths.for_run(tmp_path / "out/bad-config").result.manifest_json
-    assert json.loads(manifest.read_text())["input"]["sha256"] == hashlib.sha256(pdf.read_bytes()).hexdigest()
+    paths = ArtifactPaths.for_run(tmp_path / "out/bad-config").result
+    assert not paths.manifest_json.exists()
+    assert json.loads(paths.audit_json.read_text())["input"]["sha256"] == hashlib.sha256(pdf.read_bytes()).hexdigest()
 
 
 def test_final_manifest_preserves_runtime_input_metadata(tmp_path, monkeypatch):

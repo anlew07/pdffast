@@ -36,7 +36,7 @@ def test_stage_objects_flow_without_intermediate_json_and_match_wrappers(
     }
     monkeypatch.setattr(gate, "build_quality_gate", lambda *args: quality_data)
 
-    def fake_render(pdf, tasks, out, page_dpi, region_dpi):
+    def fake_render(pdf, tasks, out, page_dpi, region_dpi, *, inputs_dir=None):
         tasks[0]["input_image"] = str(out / "inputs/page/p0001_page.png")
 
     monkeypatch.setattr(planner, "render_task_inputs", fake_render)

@@ -9,31 +9,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
-from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-SUCCESS = frozenset({"SUCCESS", "SUCCESS_WITH_WARNINGS"})
-SAFE_PROVIDER = re.compile(r"^[A-Za-z0-9_.-]+$")
-
-
-def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    result = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        item = json.loads(line)
-        if not isinstance(item, dict):
-            raise ValueError(f"{path}:{number}: expected JSON object")
-        result.append(item)
-    return result
-
-
-def expected_fingerprint(rows: list[dict[str, Any]]) -> str:
-    return hashlib.sha256(
-        json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
-    ).hexdigest()
+from .dataset import create_output_dir, expected_fingerprint, read_jsonl
+from .omnidocbench_official import load_official_predictions, write_official_predictions
 
 
 def render_eval_config(*, gt: Path, predictions: Path) -> str:
@@ -78,7 +58,7 @@ def export_official_evaluation(
     if not rows:
         raise ValueError("empty benchmark manifest")
     ids = [row.get("page_id") for row in rows]
-    if len(set(ids)) != len(ids) or any(not isinstance(i, str) for i in ids):
+    if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
         raise ValueError("duplicate or invalid page_id")
     fingerprint = expected_fingerprint(rows)
 
@@ -88,7 +68,8 @@ def export_official_evaluation(
     if selection.get("official_annotations_sha256") and selection["official_annotations_sha256"] != annotations_sha:
         raise ValueError("official annotation fingerprint differs from selection.json")
 
-    subset, image_to_page = [], {}
+    subset, page_map = [], {}
+    filenames = set()
     for row in rows:
         index = row.get("source_annotation_index")
         if not isinstance(index, int) or isinstance(index, bool) or index < 0 or index >= len(annotated_pages):
@@ -106,69 +87,35 @@ def export_official_evaluation(
         if Path(image_name).suffix.lower() not in (".png", ".jpg"):
             raise ValueError(f"unsupported official image extension: {image_name}")
         md_filename = Path(image_name).stem + ".md"
-        if md_filename in image_to_page:
+        if md_filename in filenames:
             raise ValueError(f"duplicate official MD filename {md_filename}")
-        if index in [i.get("source_annotation_index") for i in rows if i is not row]:
-            raise ValueError(f"duplicate source_annotation_index {index}")
-        image_to_page[md_filename] = row["page_id"]
-        subset.append(page)  # full original official GT object, never concatenated text
+        filenames.add(md_filename)
+        page_map[page_id] = md_filename
+        subset.append(page)  # 保留官方标注中的布局、顺序和关系。
 
+    excluded = set(exclude or [])
+    predictions = load_official_predictions(
+        page_map=page_map, prediction_files=prediction_files or [],
+        fingerprint=fingerprint, exclude=excluded,
+    )
     gt_file = output_dir / "OmniDocBench.selected.json"
-    output_dir.mkdir(parents=True, exist_ok=True)
+    create_output_dir(output_dir)
     gt_file.write_text(json.dumps(subset, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     results = []
-    excluded = set(exclude or [])
-    records: dict[tuple[str, str], dict[str, Any]] = {}
-    providers: list[str] = []
-    for filename in prediction_files or []:
-        path = Path(filename).resolve()
-        run_path = path.parent / "run_manifest.json"
-        if run_path.is_file():
-            run_meta = json.loads(run_path.read_text(encoding="utf-8"))
-            run_fp = run_meta.get("dataset_fingerprint_sha256")
-            if run_fp and run_fp != fingerprint:
-                raise ValueError(f"prediction dataset fingerprint mismatch: {path}")
-        for rec in read_jsonl(path):
-            pid, provider = rec.get("page_id"), rec.get("provider")
-            if pid == "__teardown__":
-                continue
-            if not isinstance(provider, str) or not SAFE_PROVIDER.fullmatch(provider):
-                raise ValueError(f"invalid provider label in {path}")
-            if provider in excluded:
-                continue
-            if pid not in ids:
-                raise ValueError(f"prediction has page not selected by manifest: {pid}")
-            key = (pid, provider)
-            if key in records:
-                raise ValueError(f"duplicate Provider prediction: {key}")
-            records[key] = rec
-            if provider not in providers:
-                providers.append(provider)
-    for provider in providers:
-        directory = output_dir / "predictions" / provider
-        directory.mkdir(parents=True, exist_ok=True)
-        statuses = Counter()
-        for md_filename, page_id in image_to_page.items():
-            rec = records.get((page_id, provider))
-            status = str(rec.get("status") or "MISSING") if rec else "MISSING"
-            statuses[status] += 1
-            raw = rec.get("text") if rec and status in SUCCESS else ""
-            value = raw if isinstance(raw, str) else ""
-            # An empty .md explicitly represents a missing, failed, or empty
-            # prediction, so the official evaluator does not silently skip it.
-            (directory / md_filename).write_text(value, encoding="utf-8")
+    details = write_official_predictions(
+        page_map=page_map, predictions=predictions, out=output_dir / "predictions",
+    )
+    for provider, detail in details.items():
+        directory = Path(detail["path"])
         config_path = output_dir / "configs" / f"{provider}.yaml"
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(
             render_eval_config(gt=gt_file, predictions=directory), encoding="utf-8"
         )
         results.append({
-            "provider": provider, "status_counts": dict(statuses),
+            "provider": provider, "status_counts": detail["statuses"],
             "prediction_dir": str(directory), "config": str(config_path),
-            "empty_or_failed_predictions": sum(statuses[k] for k in statuses if k not in SUCCESS)
-            + sum(not isinstance(records.get((pid, provider), {}).get("text"), str)
-                  or not records.get((pid, provider), {}).get("text", "").strip()
-                  for pid in ids if records.get((pid, provider), {}).get("status") in SUCCESS),
+            "empty_or_failed_predictions": detail["markdown_files"] - detail["nonempty_markdown_files"],
         })
     output = {
         "source_annotations": str(annotations),

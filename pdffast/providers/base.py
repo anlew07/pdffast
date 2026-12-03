@@ -1,48 +1,15 @@
 from __future__ import annotations
 
-import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from .supplemental import SupplementalEvidence
-
-
-class ProviderAssetIntegrityError(RuntimeError):
-    """A locked Provider model asset changed after production preflight."""
-
-
-def asset_stat_identity(path: Path | str) -> dict[str, int]:
-    value = Path(path).stat()
-    return {
-        "size": value.st_size,
-        "mtime_ns": value.st_mtime_ns,
-        "ctime_ns": value.st_ctime_ns,
-        "inode": value.st_ino,
-        "device": value.st_dev,
-        "mode": stat.S_IMODE(value.st_mode),
-        "uid": value.st_uid,
-        "gid": value.st_gid,
-    }
-
-
-def validate_asset_stat_snapshot(config: dict[str, Any]) -> None:
-    snapshot = config.get("_pdffast_asset_stat_snapshot")
-    if snapshot is None:
-        return
-    if not isinstance(snapshot, dict) or not snapshot:
-        raise ProviderAssetIntegrityError("locked Provider asset stat snapshot is invalid")
-    for raw_path, expected in snapshot.items():
-        try:
-            actual = asset_stat_identity(raw_path)
-        except OSError as exc:
-            raise ProviderAssetIntegrityError(
-                f"locked Provider asset is unavailable: {raw_path}"
-            ) from exc
-        if actual != expected:
-            raise ProviderAssetIntegrityError(
-                f"locked Provider asset changed after preflight: {raw_path}"
-            )
+from .runtime.assets import (
+    ProviderAssetIntegrityError as ProviderAssetIntegrityError,
+    asset_stat_identity as asset_stat_identity,
+    validate_asset_stat_snapshot as validate_asset_stat_snapshot,
+)
+from .normalizers.supplemental import SupplementalEvidence
 
 
 @dataclass(frozen=True)
@@ -59,6 +26,7 @@ class ProviderTask:
     capability_route: str
     input_image: Path
     metadata: dict[str, Any] = field(default_factory=dict)
+    deadline: float | None = None
 
 
 @dataclass(frozen=True)

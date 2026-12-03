@@ -4,18 +4,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
+from collections import Counter
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from tempfile import mkdtemp
+from typing import Any, Callable, Iterator
 
 import pdfplumber
 from pdffast.quality.gate import QualityReport
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class FallbackPlan:
     data: dict[str, Any]
+    temporary_inputs_dir: Path | None = None
 
 STAGE = 9
 VERSION = "0.1.0"
@@ -68,12 +75,10 @@ def raster_safe_region_bbox(
     *,
     task_id: str,
 ) -> tuple[float, float, float, float]:
-    """Render a real, nonempty pixel crop even when Stage 8 bbox is subpixel.
+    """为补解析区域计算可栅格化的裁剪框。
 
-    PDF coordinates are in points; pdfplumber truncates crop boundaries in
-    image pixels, so a valid very narrow region can round to a 0x0 PNG.
-    Enlarge *only the raster input* to >=2 pixels per axis; the original
-    source_bbox remains unchanged for canonical provenance.
+    PDF 坐标以点计量，pdfplumber 会截断像素边界，狭窄区域可能得到空图。
+    各轴至少扩到两个像素，原始 source_bbox 继续用于记录内容来源。
     """
     if dpi <= 0:
         raise ValueError(f"{task_id}: invalid region DPI: {dpi}")
@@ -91,9 +96,7 @@ def raster_safe_region_bbox(
     if x1 < page_x0 or x0 > page_x1 or bottom < page_top or top > page_bottom:
         raise ValueError(f"{task_id}: region outside PDF page: {bbox}")
 
-    # Intersect to avoid expanding content outside a real page. A zero-area
-    # source region on the boundary is allowed: the raster will be enlarged
-    # inwards, while source_bbox retains the exact Stage 8 geometry.
+    # 先与页面范围相交。区域在页面边界上时，向页面内侧扩展栅格裁剪框。
     x0, x1 = max(x0, page_x0), min(x1, page_x1)
     top, bottom = max(top, page_top), min(bottom, page_bottom)
     minimum_span = 2.0 * 72.0 / dpi
@@ -219,8 +222,8 @@ def collect_tasks(qg: dict[str, Any]) -> list[dict[str, Any]]:
 def validate_task_uniqueness(tasks: list[dict[str, Any]]) -> dict[str, Any]:
     task_ids = [t["task_id"] for t in tasks]
     keys = [(t["task_type"], t["page_number"], t["source_id"]) for t in tasks]
-    dup_task_ids = sorted({x for x in task_ids if task_ids.count(x) > 1})
-    dup_keys = sorted({x for x in keys if keys.count(x) > 1})
+    dup_task_ids = sorted(key for key, count in Counter(task_ids).items() if count > 1)
+    dup_keys = sorted(key for key, count in Counter(keys).items() if count > 1)
     if dup_task_ids or dup_keys:
         raise ValueError(f"Stage9 task 重复：task_ids={dup_task_ids}, keys={dup_keys}")
 
@@ -236,91 +239,108 @@ def validate_task_uniqueness(tasks: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+_INPUT_SUBDIRECTORIES = {
+    TASK_PAGE_FALLBACK: "page",
+    TASK_REGION_FALLBACK: "region",
+    TASK_INLINE_CONTEXT_FALLBACK: "context",
+}
+
+
+def _task_input_path(root: Path, task: dict[str, Any]) -> Path:
+    kind = task["task_type"]
+    page_number = task["page_number"]
+    name = "page" if kind == TASK_PAGE_FALLBACK else task["source_id"]
+    return root / _INPUT_SUBDIRECTORIES[kind] / f"p{page_number:04d}_{name}.png"
+
+
+def _rasterize_task(page, task: dict[str, Any], path: Path, page_dpi: int, region_dpi: int) -> None:
+    whole_page = task["task_type"] == TASK_PAGE_FALLBACK
+    dpi = page_dpi if whole_page else region_dpi
+    if whole_page:
+        clip = page.bbox
+        image = page.to_image(resolution=dpi).original
+    else:
+        bbox = task.get("source_bbox")
+        if not isinstance(bbox, dict):
+            raise ValueError(f"任务缺少 bbox：{task['task_id']}")
+        clip = raster_safe_region_bbox(bbox, page.bbox, dpi, task_id=str(task["task_id"]))
+        image = page.crop(clip, strict=False).to_image(resolution=dpi).original
+
+    if image.width <= 0 or image.height <= 0:
+        raise ValueError(
+            f"{task['task_id']}: empty raster crop {image.size}; "
+            f"page={task['page_number']}, source_bbox={task.get('source_bbox')}, render_bbox={clip}"
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(path)
+    task["input_image"] = str(path)
+    task["render"] = {"renderer": "pdfplumber", "dpi": dpi}
+    if not whole_page:
+        # 单独记录实际栅格范围，保留原始区域坐标。
+        task["render"]["raster_bbox"] = dict(zip(("x0", "top", "x1", "bottom"), clip))
+        task["render"]["raster_bbox_adjusted"] = clip != bbox_to_tuple(bbox)
+
+
 def render_task_inputs(
     pdf_path: Path,
     tasks: list[dict[str, Any]],
     out_dir: Path,
     page_dpi: int,
     region_dpi: int,
+    *,
+    inputs_dir: Path | None = None,
 ) -> None:
-    page_dir = out_dir / "inputs" / "page"
-    region_dir = out_dir / "inputs" / "region"
-    context_dir = out_dir / "inputs" / "context"
-    for d in (page_dir, region_dir, context_dir):
-        d.mkdir(parents=True, exist_ok=True)
-
-    by_page: dict[int, list[dict[str, Any]]] = {}
-    for t in tasks:
-        by_page.setdefault(t["page_number"], []).append(t)
-
+    root = inputs_dir if inputs_dir is not None else out_dir / "inputs"
     with pdfplumber.open(str(pdf_path)) as pdf:
-        if len(pdf.pages) < max(by_page or [0]):
-            raise ValueError("PDF 页数小于 Stage9 任务最大页码")
+        if len(pdf.pages) < max((task["page_number"] for task in tasks), default=0):
+            raise ValueError("PDF 页数小于任务最大页码")
+        for task in sorted(tasks, key=lambda item: item["page_number"]):
+            page = pdf.pages[task["page_number"] - 1]
+            _rasterize_task(page, task, _task_input_path(root, task), page_dpi, region_dpi)
 
-        for pn in sorted(by_page):
-            page = pdf.pages[pn - 1]
-            for task in by_page[pn]:
-                ttype = task["task_type"]
-                if ttype == TASK_PAGE_FALLBACK:
-                    img = page.to_image(resolution=page_dpi).original
-                    path = page_dir / f"p{pn:04d}_page.png"
-                else:
-                    bbox = task.get("source_bbox")
-                    if not isinstance(bbox, dict):
-                        raise ValueError(f"任务缺少 bbox：{task['task_id']}")
-                    source_clip = bbox_to_tuple(bbox)
-                    clip = raster_safe_region_bbox(
-                        bbox, page.bbox, region_dpi, task_id=str(task["task_id"])
-                    )
-                    cropped = page.crop(clip, strict=False)
-                    img = cropped.to_image(resolution=region_dpi).original
-                    if ttype == TASK_REGION_FALLBACK:
-                        path = region_dir / f"p{pn:04d}_{task['source_id']}.png"
-                    elif ttype == TASK_INLINE_CONTEXT_FALLBACK:
-                        path = context_dir / f"p{pn:04d}_{task['source_id']}.png"
-                    else:
-                        raise ValueError(f"未知 task_type：{ttype}")
 
-                if img.width <= 0 or img.height <= 0:
-                    raise ValueError(
-                        f"{task['task_id']}: empty raster crop {img.size}; "
-                        f"page={pn}, source_bbox={task.get('source_bbox')}, "
-                        f"render_bbox={clip if ttype != TASK_PAGE_FALLBACK else page.bbox}"
-                    )
-                img.save(path)
-                task["input_image"] = str(path)
-                task["render"] = {
-                    "renderer": "pdfplumber",
-                    "dpi": page_dpi if ttype == TASK_PAGE_FALLBACK else region_dpi,
-                }
-                if ttype != TASK_PAGE_FALLBACK:
-                    # Distinguish the OCR-only pixel footprint from the source
-                    # region. Never overwrite source_bbox or the Stage 8 evidence.
-                    task["render"]["raster_bbox"] = {
-                        key: value for key, value in zip(("x0", "top", "x1", "bottom"), clip)
-                    }
-                    task["render"]["raster_bbox_adjusted"] = clip != source_clip
+@contextmanager
+def open_task_input_renderer(
+    plan: FallbackPlan, pdf_path: Path, *, page_dpi: int, region_dpi: int,
+) -> Iterator[Callable[[str], None]]:
+    """按派发顺序生成任务图，整轮执行只打开一次 PDF。"""
+    tasks = {task["task_id"]: task for task in plan.data["tasks"]}
+    with ExitStack() as resources:
+        pdf = None
+
+        def materialize(task_id: str) -> None:
+            nonlocal pdf
+            task = tasks[task_id]
+            if pdf is None:
+                pdf = resources.enter_context(pdfplumber.open(str(pdf_path)))
+            page_number = task["page_number"]
+            if not 1 <= page_number <= len(pdf.pages):
+                raise ValueError(f"{task_id}: 任务页码超出 PDF 范围：{page_number}")
+            _rasterize_task(pdf.pages[page_number - 1], task, Path(task["input_image"]), page_dpi, region_dpi)
+            plan.data["summary"]["rendered_input_count"] += 1
+
+        yield materialize
 
 
 def build_markdown(doc: dict[str, Any]) -> str:
     s = doc["summary"]
     lines = [
-        "# Stage 9 Fallback Execution Preparation",
+        "# 补解析任务计划",
         "",
         f"- 文件：{doc['source_file']}",
         f"- 页数：{doc['page_count']}",
-        f"- Stage9 版本：{doc['version']}",
+        f"- 补解析计划版本：{doc['version']}",
         f"- 状态：{doc['status']}",
         "",
-        "> v0.1.0 只把 Stage8 已确认的 fallback 路由物化为稳定 execution units，并渲染统一输入图；不在本版本内选择/调用第三方 OCR、layout 或 vision provider。",
+        "> 根据质量判断生成补解析任务和输入图片，工具选择在后续执行规划时进行。",
         "",
-        "## Summary",
+        "## 摘要",
         "",
         "```json",
         json.dumps(s, ensure_ascii=False, indent=2),
         "```",
         "",
-        "## Tasks",
+        "## 任务列表",
         "",
         "| task | type | page | source | provider | input |",
         "|---|---|---:|---|---|---|",
@@ -341,8 +361,10 @@ def create_fallback_plan(
     page_dpi: int = DEFAULT_PAGE_DPI,
     region_dpi: int = DEFAULT_REGION_DPI,
     render_inputs: bool = True,
+    temporary_inputs: bool = False,
+    defer_inputs: bool = False,
 ) -> FallbackPlan:
-    """Build Stage 9.1 from a QualityReport without reading Stage 8 JSON."""
+    """直接从质量判断结果生成补解析计划。"""
     quality_gate_path = Path(quality_gate_path)
     pdf_path = Path(pdf_path)
     output_dir = Path(output_dir)
@@ -355,15 +377,28 @@ def create_fallback_plan(
     tasks = collect_tasks(qg)
     summary = validate_task_uniqueness(tasks)
     output_dir.mkdir(parents=True, exist_ok=True)
-    if render_inputs:
-        render_task_inputs(pdf_path, tasks, output_dir, page_dpi, region_dpi)
+    temporary_inputs_dir = None
+    if render_inputs and tasks:
+        if temporary_inputs:
+            inputs_root = output_dir / "inputs"
+            inputs_root.mkdir(parents=True, exist_ok=True)
+            temporary_inputs_dir = Path(mkdtemp(prefix="run-", dir=inputs_root))
+        if defer_inputs:
+            root = temporary_inputs_dir or output_dir / "inputs"
+            for task in tasks:
+                task["input_image"] = str(_task_input_path(root, task))
+        else:
+            render_task_inputs(
+                pdf_path, tasks, output_dir, page_dpi, region_dpi,
+                inputs_dir=temporary_inputs_dir,
+            )
 
     summary.update(
         {
             "page_fallback_task_count": summary["task_type_counts"].get(TASK_PAGE_FALLBACK, 0),
             "region_fallback_task_count": summary["task_type_counts"].get(TASK_REGION_FALLBACK, 0),
             "inline_context_fallback_task_count": summary["task_type_counts"].get(TASK_INLINE_CONTEXT_FALLBACK, 0),
-            "rendered_input_count": sum(1 for task in tasks if task.get("input_image")),
+            "rendered_input_count": 0 if defer_inputs else sum(1 for task in tasks if task.get("input_image")),
             "provider_assigned_count": sum(
                 1 for task in tasks if task.get("provider_route") != "UNASSIGNED"
             ),
@@ -395,10 +430,32 @@ def create_fallback_plan(
         "summary": summary,
         "tasks": tasks,
     }
-    return FallbackPlan(doc)
+    return FallbackPlan(doc, temporary_inputs_dir)
 
 
-def write_fallback_plan(plan: FallbackPlan, output_dir: Path) -> None:
+def discard_task_inputs(plan: FallbackPlan) -> None:
+    """回收本次运行生成的 PNG，保留工具额外生成的文件。"""
+    if plan.temporary_inputs_dir is None:
+        return
+    root = plan.temporary_inputs_dir.absolute()
+    for task in plan.data["tasks"]:
+        if not task.get("input_image"):
+            continue
+        image = Path(task["input_image"])
+        try:
+            if image.suffix == ".png" and image.parent.resolve().is_relative_to(root):
+                image.unlink(missing_ok=True)
+        except (OSError, RuntimeError):
+            LOGGER.warning("无法回收补解析 PNG：%s", image, exc_info=True)
+
+    for directory in (root / "page", root / "region", root / "context", root):
+        with suppress(OSError):
+            directory.rmdir()
+
+
+def write_fallback_plan(
+    plan: FallbackPlan, output_dir: Path, *, include_markdown: bool = True,
+) -> None:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     doc = plan.data
@@ -406,10 +463,11 @@ def write_fallback_plan(plan: FallbackPlan, output_dir: Path) -> None:
         json.dumps(doc, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    (output_dir / "fallback_execution_manifest.md").write_text(
-        build_markdown(doc),
-        encoding="utf-8",
-    )
+    if include_markdown:
+        (output_dir / "fallback_execution_manifest.md").write_text(
+            build_markdown(doc),
+            encoding="utf-8",
+        )
 
 
 def run_fallback_planning(
@@ -421,7 +479,7 @@ def run_fallback_planning(
     region_dpi: int = DEFAULT_REGION_DPI,
     render_inputs: bool = True,
 ) -> dict[str, Any]:
-    """Compatibility API reading Stage 8 JSON and writing Stage 9.1 artifacts."""
+    """从已落盘的质量判断结果生成补解析产物。"""
     quality_gate_path = Path(quality_gate_path)
     plan = create_fallback_plan(
         quality_report=QualityReport(load_json(quality_gate_path)),

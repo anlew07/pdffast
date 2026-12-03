@@ -78,7 +78,7 @@ def validate_execution_manifest(doc: dict[str, Any]) -> None:
 
 
 def route_for_task(task: dict[str, Any]) -> tuple[str, str]:
-    """只根据 Stage9 已物化的 execution scope 选择能力类型，不重做 Stage8 语义判断。"""
+    """只依据回退计划生成的执行范围选择能力类型，沿用质量判定的语义决策。"""
     ttype = task.get("task_type")
     if ttype == TASK_PAGE_FALLBACK:
         decision = str(task.get("stage8_decision") or "")
@@ -104,7 +104,7 @@ def route_for_task(task: dict[str, Any]) -> tuple[str, str]:
             "该任务是 tiny raster 与 native-text 组成的局部上下文；需要上下文感知的多模态解析能力，避免逐 glyph 解析。",
         )
     if ttype == TASK_REGION_FALLBACK:
-        # 不再根据 text_like / structure_like 强行分 OCR/layout，避免 Stage8 v0.3.0 的误路由问题。
+        # 沿用质量判定选定的能力类型，避免按 text_like 或 structure_like 强行分流造成误路由。
         return (
             ROUTE_REGION_MULTIMODAL_PARSE,
             "Stage8 已确认该局部 raster 不能安全忽略；使用统一多模态区域解析，text/structure/photo 仅作为执行提示。",
@@ -300,7 +300,7 @@ def create_capability_plan(
     fallback_plan: FallbackPlan,
     manifest_path: Path,
 ) -> CapabilityPlan:
-    """Route Stage 9.1 tasks without reading the execution manifest."""
+    """根据回退任务计划路由，无需读取执行清单。"""
     manifest_path = Path(manifest_path)
     doc = fallback_plan.data
     validate_execution_manifest(doc)
@@ -344,7 +344,9 @@ def create_capability_plan(
     return CapabilityPlan(plan)
 
 
-def write_capability_plan(capability_plan: CapabilityPlan, output_dir: Path) -> None:
+def write_capability_plan(
+    capability_plan: CapabilityPlan, output_dir: Path, *, include_markdown: bool = True,
+) -> None:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     plan = capability_plan.data
@@ -352,10 +354,11 @@ def write_capability_plan(capability_plan: CapabilityPlan, output_dir: Path) -> 
         json.dumps(plan, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    (output_dir / "provider_plan.md").write_text(
-        build_markdown(plan),
-        encoding="utf-8",
-    )
+    if include_markdown:
+        (output_dir / "provider_plan.md").write_text(
+            build_markdown(plan),
+            encoding="utf-8",
+        )
 
 
 def run_capability_routing(
@@ -363,7 +366,7 @@ def run_capability_routing(
     manifest_path: Path,
     output_dir: Path,
 ) -> dict[str, Any]:
-    """Compatibility API reading Stage 9.1 JSON and writing Stage 9.2 artifacts."""
+    """兼容接口，读取回退任务计划 JSON 并写出能力路由产物。"""
     plan = create_capability_plan(
         fallback_plan=FallbackPlan(load_json(Path(manifest_path))),
         manifest_path=manifest_path,

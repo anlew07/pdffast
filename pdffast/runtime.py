@@ -1,4 +1,4 @@
-"""Per-parse logging, progress observation and runtime output capture."""
+"""单次解析的日志、进度观察和运行输出捕获。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import json
 import itertools
 import os
+import queue
 import logging
 import sys
 import threading
@@ -15,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterator, TextIO
 
-from pdffast.errors import ParseCancelledError, ParseExecutionError
+from pdffast.errors import ConfigurationError, ExecutionTimeoutError, ParseCancelledError, ParseExecutionError
 from pdffast.runtime_format import ChineseRuntimeFormatter, CompactRuntimeFormatter, ConsoleRuntimeFilter, log_mode
 
 
@@ -37,6 +38,17 @@ def check_parse_cancelled() -> None:
         raise ParseCancelledError("parse aborted during service shutdown")
 
 
+def check_execution_budget(deadline: float | None, *, stage: str | None = None, clock=time.monotonic) -> None:
+    check_parse_cancelled()
+    if deadline is not None and clock() >= deadline:
+        observation = current_observation()
+        if stage is None and observation is not None:
+            stage, _ = observation.failure_context()
+        raise ExecutionTimeoutError(
+            "PDF 解析已达到配置的运行时限", stage=stage, details={"cause_type": "TimeoutError"},
+        )
+
+
 _capture_stream: ContextVar[TextIO | None] = ContextVar("pdffast_capture", default=None)
 _observation: ContextVar[ParseObservation | None] = ContextVar("pdffast_observation", default=None)
 _capture_lock = threading.RLock()
@@ -45,7 +57,7 @@ _host_handlers: set[logging.Handler] = set()
 
 
 class _ContextStream:
-    """Route Python output to its caller's capture, leaving other threads alone."""
+    """将 Python 输出转发给调用方的捕获器，其他线程继续使用各自的输出。"""
 
     def __init__(self, fallback: TextIO):
         self.fallback = fallback
@@ -78,10 +90,10 @@ class _CapturedLogHandler(logging.StreamHandler):
 
 @contextlib.contextmanager
 def capture_runtime_output(log_path: Path, *, enabled: bool = True) -> Iterator[None]:
-    """Capture this context's debug output without replacing root handlers.
+    """捕获当前上下文的调试输出，沿用现有根日志处理器。
 
-    Shared stream routers exist only while captures are active. Runtime events
-    use a separate live logger; ordinary captured debug logs remain quiet.
+    仅在有捕获器活动时启用共享流路由器。运行事件通过独立的实时日志器输出，
+    普通调试日志只在当前上下文内捕获。
     """
     if not enabled:
         yield
@@ -125,8 +137,10 @@ _console_ids = itertools.count(1)
 
 
 class _LiveEventHandler(logging.Handler):
-    def __init__(self, *, mode: str | None = None) -> None:
+    def __init__(self, *, mode: str | None = None, background: bool = False) -> None:
         super().__init__()
+        self._output = queue.Queue(maxsize=256) if background else None
+        self._writer: threading.Thread | None = None
         mode = log_mode() if mode is None else mode
         self.addFilter(ConsoleRuntimeFilter(mode))
         self.setFormatter(ChineseRuntimeFormatter() if mode == "debug" else CompactRuntimeFormatter())
@@ -136,20 +150,59 @@ class _LiveEventHandler(logging.Handler):
             stream = sys.stderr
             if isinstance(stream, _ContextStream):
                 stream = stream.fallback
-            stream.write(self.format(record) + "\n")
-            stream.flush()
+            line = self.format(record) + "\n"
+            if self._output is None:
+                stream.write(line)
+                stream.flush()
+            else:
+                if self._writer is None:
+                    self._writer = threading.Thread(
+                        target=self._write_console, name="pdffast-console-log", daemon=True,
+                    )
+                    self._writer.start()
+                self._output.put_nowait((stream, line))
+        except queue.Full:
+            # 日志接收端拥塞时让解析继续，已写入文件的运行记录仍可用。
+            pass
         except Exception:
             self.handleError(record)
+
+    def _write_console(self) -> None:
+        while True:
+            message = self._output.get()
+            if isinstance(message, threading.Event):
+                message.set()
+                continue
+            stream, line = message
+            try:
+                stream.write(line)
+                stream.flush()
+            except Exception:
+                pass
+
+    def flush(self) -> None:
+        if self._writer is None:
+            return
+        drained = threading.Event()
+        try:
+            self._output.put_nowait(drained)
+        except queue.Full:
+            return
+        drained.wait(0.05)
 
 
 _events = logging.getLogger("pdffast.runtime.events")
 _events.setLevel(logging.INFO)
 _events.propagate = False
-_events.addHandler(_LiveEventHandler())
+try:
+    _events.addHandler(_LiveEventHandler(background=True))
+except ConfigurationError:
+    # 配置校验由命令和解析入口执行，导入模块时保留基本日志能力。
+    _events.addHandler(_LiveEventHandler(mode="normal", background=True))
 
 
 class ParseObservation:
-    """Small run-owned state; stores no document, predictions or task payloads."""
+    """保存执行期间的少量状态，省略文档、预测结果和任务负载。"""
 
     def __init__(self, run_id: str, *, log_path: Path | None, heartbeat_interval: float):
         if heartbeat_interval <= 0:
@@ -165,6 +218,8 @@ class ParseObservation:
         self._completed: int | None = None
         self._total: int | None = None
         self._lock = threading.Lock()
+        self._emitting = threading.Lock()
+        self._closing = threading.Event()
         self._stop = threading.Event()
         self._interval = heartbeat_interval
         self._thread = threading.Thread(
@@ -193,6 +248,17 @@ class ParseObservation:
             return result
 
     def _emit(self, event: str, *, exc: BaseException | None = None, **fields: Any) -> None:
+        if not self._emitting.acquire(timeout=0.05):
+            return
+        try:
+            if not self._closing.is_set():
+                self._publish(event, exc=exc, **fields)
+        finally:
+            if self._closing.is_set():
+                self._close_log()
+            self._emitting.release()
+
+    def _publish(self, event: str, *, exc: BaseException | None = None, **fields: Any) -> None:
         payload = self._snapshot()
         payload.update(fields, event=event, timestamp=datetime.now(timezone.utc).isoformat())
         if exc is not None:
@@ -205,8 +271,8 @@ class ParseObservation:
             extra=payload,
         )
         record.console_run_id = self._console_id
-        # Observability sinks must not turn a recovered provider error into a
-        # pipeline failure, or replace the original exception during teardown.
+        # 可观测性回调失败时，已恢复的服务商错误仍应保持可恢复，
+        # 清理期间也应保留原始异常。
         try:
             _events.handle(record)
         except Exception:
@@ -230,7 +296,7 @@ class ParseObservation:
         self.progress("provider_initialization_started", "provider_initialization")
 
     def failure_context(self) -> tuple[str, dict[str, Any]]:
-        """Return safe diagnostic fields even once the observation scope exits."""
+        """即使观察上下文已经退出，仍返回可公开的诊断字段。"""
         with self._lock:
             details: dict[str, Any] = {}
             if self._provider is not None:
@@ -279,7 +345,7 @@ class ParseObservation:
             self._provider = self._task_id = self._task_started = None
 
     def diagnostic(self, event: str, **fields: Any) -> None:
-        """Emit observational data without resetting actual progress time."""
+        """发送观察数据，并保留实际进度时间。"""
         self._emit(event, **fields)
 
     def failure(self, event: str, exc: BaseException, **fields: Any) -> None:
@@ -296,16 +362,29 @@ class ParseObservation:
     def stop_heartbeat(self) -> None:
         self._stop.set()
         if self._thread.ident is not None:
-            self._thread.join()
+            self._thread.join(timeout=0.05)
 
     def close(self) -> None:
         self.stop_heartbeat()
+        self._closing.set()
+        # 阻塞的日志回调返回后由发出该条事件的线程关闭文件。
+        if self._emitting.acquire(blocking=False):
+            try:
+                self._close_log()
+            finally:
+                self._emitting.release()
+        for handler in _events.handlers:
+            if isinstance(handler, _LiveEventHandler):
+                handler.flush()
+
+    def _close_log(self) -> None:
         if self._file is not None:
             try:
                 self._file.close()
             except Exception:
-                # A failed diagnostic sink must not change the parse result.
                 pass
+            finally:
+                self._file = None
 
 
 def current_observation() -> ParseObservation | None:
@@ -323,7 +402,7 @@ def runtime_progress(event: str, phase: str) -> None:
 def observe_parse(
     run_id: str, *, log_path: Path | None = None, heartbeat_interval: float = 30.0,
 ) -> Iterator[ParseObservation]:
-    """Own heartbeat resources and preserve exceptions, including cancellation."""
+    """负责心跳资源的生命周期，并保留包括取消在内的异常。"""
     existing = current_observation()
     if existing is not None and existing.run_id == run_id:
         yield existing

@@ -227,3 +227,32 @@ def test_native_complete_does_not_bypass_route_configuration_validation(tmp_path
     )
     with pytest.raises(ValueError, match="missing route"):
         policy.create_provider_execution_plan(capability, candidates)
+
+
+
+@pytest.mark.parametrize("reuse_run_id", [False, True])
+def test_ordinary_parse_never_publishes_rejected_markdown(tmp_path, monkeypatch, reuse_run_id):
+    from pdffast import OutputValidationError, PDFFastParser
+    from pdffast.pipeline import runner
+
+    render = runner.build_rendered_document
+
+    def substitute_markdown(document):
+        _, manifest = render(document)
+        return "错配的 Markdown 正文\n", manifest
+
+    source = tmp_path / "native.pdf"
+    source.write_bytes(native_pdf())
+    parser = PDFFastParser(output_root=tmp_path, provider_configs={}, registry=NoProviders(),
+                           normalizer=no_normalization)
+    if reuse_run_id:
+        previous = parser.parse(source, run_id="audit-fault")
+        assert previous.artifacts["result_manifest"].is_file()
+    monkeypatch.setattr(runner, "build_rendered_document", substitute_markdown)
+    with pytest.raises(OutputValidationError):
+        parser.parse(source, run_id="audit-fault")
+    result = tmp_path / "audit-fault" / "result"
+    rejected = json.loads((result / "audit.json").read_text())
+    assert not rejected["validation"]["pass"]
+    assert rejected["input"]["filename"] == source.name
+    assert not (result / "manifest.json").exists()

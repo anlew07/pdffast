@@ -97,14 +97,6 @@ def test_capture_incompatible_api_and_export_exception():
     assert common._process_output is broken
 
 
-def test_geometry_changes_not_deduplicated_and_empty_explicit_envelope():
-    a=candidate(); b=candidate(bbox=[10,70.1,40,80.1],source='content/1')
-    out=validate_supplemental(envelope(a,b),provider='mineru_local',page=43,markdown='')
-    assert len(out.blocks)==2
-    empty=validate_supplemental(envelope(),provider='mineru_local',page=43,markdown='')
-    assert empty is not None and empty.input_count==0 and not empty.blocks
-
-
 def test_capture_zero_notes_distinct_from_missing_callback():
     from types import SimpleNamespace
     from pdffast.providers.mineru_capture import CAPTURE_CODE

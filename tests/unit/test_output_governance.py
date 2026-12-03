@@ -39,7 +39,7 @@ def test_parser_accepts_parser_config_as_public_configuration(
         capture_output=False,
         page_dpi=180,
         region_dpi=320,
-        rapidocr_workers=2,
+        rapidocr_workers=1,
         table_mode="all",
         provider_configs={"provider": {"runtime_enabled": True}},
         registry=registry,
@@ -68,7 +68,7 @@ def test_parser_accepts_parser_config_as_public_configuration(
     assert context.capture_output is False
     assert context.page_dpi == 180
     assert context.region_dpi == 320
-    assert context.rapidocr_workers == 2
+    assert context.rapidocr_workers == 1
     assert context.table_mode == "all"
     assert captured["registry"] is registry
     assert captured["normalizer"] is normalizer

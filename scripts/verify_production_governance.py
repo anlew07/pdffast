@@ -14,6 +14,9 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError as JSONSchemaSchemaError
 from jsonschema.exceptions import ValidationError as JSONSchemaValidationError
@@ -24,8 +27,11 @@ from pdffast.application.execution_contract import public_provider_runtime
 from pdffast.application.input_fingerprint import fingerprint_input
 from pdffast.application.production_preflight import preflight_snapshot
 from pdffast.application.production_profile import load_production_profile
+from pdffast.config import validate_max_wall_seconds
+from pdffast.fallback.predictions import resolve_attempt_canonicals
 from pdffast.pipeline.artifacts import ArtifactPaths
 from pdffast.providers.base import ProviderTask
+from scripts._acceptance_child import DEFAULT_TIMEOUT_SECONDS, TIMEOUT_EXIT_CODE, run_acceptance_child
 
 
 def _emit(data: dict) -> None:
@@ -527,26 +533,17 @@ def _verify_execution_contract(
             attempts = prediction.get("attempts")
             if not chain or not isinstance(attempts, list) or not 0 < len(attempts) <= len(chain):
                 return False
-            accepted_positions = []
+            resolve_attempt_canonicals(prediction)
             for position, attempt in enumerate(attempts):
-                if not isinstance(attempt, dict):
-                    return False
                 provider = attempt.get("provider")
-                canonical = attempt.get("canonical")
                 if (
                     type(attempt.get("chain_index")) is not int
                     or attempt.get("chain_index") != position
                     or provider != chain[position] or provider not in allowed
-                    or type(attempt.get("accepted")) is not bool
-                    or not isinstance(canonical, dict)
-                    or canonical.get("task_id") != task_id
-                    or (canonical.get("provider") or {}).get("name") != provider
                 ):
                     return False
                 observed_attempts[provider] += 1
                 observed_dispatch[position, provider, task_id] += 1
-                if attempt["accepted"]:
-                    accepted_positions.append(position)
 
             selected_provider = prediction.get("selected_provider")
             is_terminal = prediction.get("terminal_fallback_applied")
@@ -560,21 +557,14 @@ def _verify_execution_contract(
             ):
                 return False
             if selected_provider is not None:
-                if (
-                    accepted_positions != [len(attempts) - 1]
-                    or selected_provider != attempts[-1]["provider"]
-                    or prediction.get("selected_canonical") != attempts[-1]["canonical"]
-                    or is_terminal or is_failure
-                ):
+                if is_terminal or is_failure:
                     return False
                 observed_accepted += 1
                 observed_selected[selected_provider] += 1
             else:
                 terminal_action = (task.get("terminal_fallback") or {}).get("action")
                 if (
-                    accepted_positions or len(attempts) != len(chain)
-                    or prediction.get("selected_canonical") is not None
-                    or is_terminal is not bool(terminal_action)
+                    len(attempts) != len(chain) or is_terminal is not bool(terminal_action)
                     or is_failure is is_terminal
                     or prediction.get("terminal_fallback_action")
                     != (terminal_action if is_terminal else None)
@@ -803,10 +793,15 @@ def main() -> int:
     mode.add_argument("--native-only", action="store_true")
     mode.add_argument("--provider")
     parser.add_argument("--run-id")
+    parser.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.child:
         return _child(args)
+    try:
+        validate_max_wall_seconds(args.timeout_seconds)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     args.output_root.mkdir(parents=True, exist_ok=True)
     run_id = args.run_id or f"governance-{uuid4().hex}"
@@ -832,19 +827,40 @@ def main() -> int:
     if args.run_id is None:
         command.extend(["--run-id", run_id])
     command.append("--child")
-    child = subprocess.run(command, capture_output=True, text=True, errors="replace", check=False)
-    events = []
-    for line in child.stdout.splitlines():
+    stdout_path = args.output_root / f"{run_id}.stdout.log"
+    stderr_path = args.output_root / f"{run_id}.stderr.log"
+
+    def private_log(path, flags):
+        return os.open(path, flags, 0o600)
+
+    timed_out = False
+    with (
+        open(stdout_path, "x", encoding="utf-8", opener=private_log) as stdout,
+        open(stderr_path, "x", encoding="utf-8", opener=private_log) as stderr,
+    ):
         try:
-            event = json.loads(line)
-            if isinstance(event, dict) and "pdffast_acceptance_event" in event:
-                events.append(event)
-        except json.JSONDecodeError:
-            continue
+            returncode = run_acceptance_child(
+                command, cwd=Path.cwd(), stdout=stdout, stderr=stderr, timeout=args.timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            returncode = TIMEOUT_EXIT_CODE
+            stderr.write(f"验收子进程超过时限：{args.timeout_seconds} 秒\n")
+    events = []
+    with stdout_path.open(encoding="utf-8", errors="replace") as stdout:
+        for line in stdout:
+            try:
+                event = json.loads(line)
+                if isinstance(event, dict) and "pdffast_acceptance_event" in event:
+                    events.append(event)
+            except json.JSONDecodeError:
+                continue
+    with stderr_path.open(encoding="utf-8", errors="replace") as stderr:
+        recursive_mutex_abort = any("recursive_mutex lock failed" in line for line in stderr)
     report = {
-        "run_id": run_id, "returncode": child.returncode, "events": events,
-        "recursive_mutex_abort_signature": "recursive_mutex lock failed" in child.stderr,
-        "child_started": bool(events),
+        "run_id": run_id, "returncode": returncode, "events": events,
+        "timed_out": timed_out, "logs": {"stdout": stdout_path.name, "stderr": stderr_path.name},
+        "recursive_mutex_abort_signature": recursive_mutex_abort, "child_started": bool(events),
     }
     if args.provider:
         report["provider"] = args.provider
@@ -853,7 +869,7 @@ def main() -> int:
             and event.get("effective_config_fingerprint") == expected["effective_config_fingerprint"]
             for event in events
         )
-        report["acceptance"] = "PASS" if child.returncode == 0 and identity_matches and any(
+        report["acceptance"] = "PASS" if returncode == 0 and identity_matches and any(
             event["pdffast_acceptance_event"] == "provider_execute_returned"
             and event["status"] in {"SUCCESS", "SUCCESS_WITH_WARNINGS"} and event["nonempty"]
             for event in events
@@ -861,7 +877,7 @@ def main() -> int:
     else:
         if args.native_only:
             input_sha256 = fingerprint_input(run_dir.parent / f"{run_id}.pdf")["sha256"]
-        report.update(summarize_parse(run_dir, child.returncode, expected, input_sha256=input_sha256))
+        report.update(summarize_parse(run_dir, returncode, expected, input_sha256=input_sha256))
         if args.native_only and report["planned_task_count"] != 0:
             report["acceptance"] = "FAIL"
         if args.pdf is not None:

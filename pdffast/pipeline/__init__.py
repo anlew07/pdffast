@@ -1,2 +1,2 @@
-"""Pipeline orchestration contracts."""
+"""解析流水线编排契约。"""
 

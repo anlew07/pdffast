@@ -1,16 +1,18 @@
-"""Build provenance from the completed plan, execution state and published records."""
+"""根据完成的计划、执行状态和已发布记录构建来源信息。"""
 
 from __future__ import annotations
 
 import json
 import os
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
 from pdffast.fallback.executor import ProviderExecutionResult
 from pdffast.fallback.policy import ProviderExecutionPlan
+from pdffast.fallback.predictions import resolve_attempt_canonicals
 from pdffast.runtime import check_parse_cancelled
 
 SCHEMA_VERSION = "1.0"
@@ -95,21 +97,6 @@ def collect_execution_statistics(
         _require(bool(chain) and set(chain) <= set(allowed_providers), f"{task_id} invalid planned chain")
         attempts = item["attempts"]
         _require(0 < len(attempts) <= len(chain), f"{task_id} missing or excessive attempts")
-        acceptance = []
-        for position, attempt in enumerate(attempts):
-            name = attempt["provider"]
-            _require(
-                type(attempt["chain_index"]) is int and attempt["chain_index"] == position
-                and name == chain[position]
-                and attempt["canonical"]["provider"]["name"] == name
-                and attempt["canonical"]["task_id"] == task_id,
-                f"{task_id} invalid attempt identity or order",
-            )
-            _require(type(attempt["accepted"]) is bool, f"{task_id} invalid acceptance flag")
-            attempted[name] += 1
-            dispatch[position, name, task_id] += 1
-            if attempt["accepted"]:
-                acceptance.append(position)
         provider = item["selected_provider"]
         terminal = item["terminal_fallback_applied"]
         failure = item["pipeline_failure"]
@@ -119,18 +106,23 @@ def collect_execution_statistics(
             and failure is ref["pipeline_failure"],
             f"{task_id} outcome differs from index",
         )
-        if provider is not None:
+        resolve_attempt_canonicals(item)
+        for position, attempt in enumerate(attempts):
+            name = attempt["provider"]
             _require(
-                acceptance == [len(attempts) - 1] and provider == attempts[-1]["provider"]
-                and item["selected_canonical"] == attempts[-1]["canonical"] and not terminal and not failure,
-                f"{task_id} selected prediction disagrees with acceptance",
+                type(attempt["chain_index"]) is int and attempt["chain_index"] == position
+                and name == chain[position],
+                f"{task_id} invalid attempt identity or order",
             )
+            attempted[name] += 1
+            dispatch[position, name, task_id] += 1
+        if provider is not None:
+            _require(not terminal and not failure, f"{task_id} selected prediction disagrees with acceptance")
             selected[provider] += 1
         else:
             terminal_action = (task.get("terminal_fallback") or {}).get("action")
             _require(
-                not acceptance and len(attempts) == len(chain)
-                and item["selected_canonical"] is None and terminal is bool(terminal_action)
+                len(attempts) == len(chain) and terminal is bool(terminal_action)
                 and failure is not terminal
                 and item["terminal_fallback_action"] == (terminal_action if terminal else None),
                 f"{task_id} invalid exhausted outcome",
@@ -181,7 +173,13 @@ def build_parser_provenance(identity: dict, statistics: dict) -> dict[str, Any]:
     }
 
 
-def publish_manifest(path: Path, manifest: dict[str, Any]) -> None:
+def publish_manifest(
+    path: Path,
+    manifest: dict[str, Any],
+    *,
+    before_publish: Callable[[], None] | None = None,
+) -> None:
+    """在临时文件完成写入后核对发布条件，再原子替换清单。"""
     encoded = json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False)
     temporary = None
     try:
@@ -193,6 +191,8 @@ def publish_manifest(path: Path, manifest: dict[str, Any]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         check_parse_cancelled()
+        if before_publish is not None:
+            before_publish()
         os.replace(temporary, path)
     finally:
         if temporary is not None:

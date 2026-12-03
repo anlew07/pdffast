@@ -76,14 +76,14 @@ def test_indra_smoke_keeps_full_log_and_prints_only_summary(tmp_path, monkeypatc
     pdf = tmp_path / "fixture.pdf"
     pdf.write_bytes(b"%PDF-1.4\n")
 
-    def fake_subprocess(command, *, cwd, stdout, stderr, check):
+    def fake_subprocess(command, *, cwd, stdout, stderr, timeout):
         assert stderr == subprocess.STDOUT
-        assert check is False
+        assert timeout > 0
         assert "--run-id" in command
         stdout.write("PRIVATE_OCR_TEXT\n" * 200)
-        return subprocess.CompletedProcess(command, 0)
+        return 0
 
-    monkeypatch.setattr(verify_indra_runtime.subprocess, "run", fake_subprocess)
+    monkeypatch.setattr(verify_indra_runtime, "run_acceptance_child", fake_subprocess)
     run_dir = verify_indra_runtime.smoke_pdf(tmp_path, pdf)
     output = capsys.readouterr().out
     assert "PASS: PDF smoke" in output
@@ -100,11 +100,11 @@ def test_indra_smoke_failure_keeps_full_log_but_tails_error(tmp_path, monkeypatc
     pdf = tmp_path / "fixture.pdf"
     pdf.write_bytes(b"%PDF-1.4\n")
 
-    def fail_subprocess(command, *, cwd, stdout, stderr, check):
+    def fail_subprocess(command, *, cwd, stdout, stderr, timeout):
         stdout.write("ERROR_SENTINEL\n" * 60)
-        return subprocess.CompletedProcess(command, 2)
+        return 2
 
-    monkeypatch.setattr(verify_indra_runtime.subprocess, "run", fail_subprocess)
+    monkeypatch.setattr(verify_indra_runtime, "run_acceptance_child", fail_subprocess)
     with pytest.raises(SystemExit) as exc:
         verify_indra_runtime.smoke_pdf(tmp_path, pdf)
     assert exc.value.code == 2
@@ -169,3 +169,66 @@ def test_embedded_cli_status_and_single_json_output(tmp_path, monkeypatch, capsy
     output = capsys.readouterr()
     assert json.loads(output.out)["status"] == status
     assert "internal parser progress" in output.err
+
+
+@pytest.mark.parametrize("has_default", [False, True])
+def test_explicit_config_does_not_read_checkout_defaults(tmp_path, monkeypatch, has_default):
+    from scripts import run_pipeline
+
+    from pdffast.application import parse_service
+    from pdffast.result import ParseResult
+
+    pdf = tmp_path / "input.pdf"
+    pdf.touch()
+    explicit = tmp_path / "explicit.json"
+    explicit.write_text('{"providers":{}}')
+    if has_default:
+        defaults = tmp_path / "configs"
+        defaults.mkdir()
+        (defaults / "providers.json").write_text(
+            '{"providers":{},"provider_chain_overrides":{"PAGE_DOCUMENT_OCR":["default_only"]}}'
+        )
+
+    def fake_pipeline(context, **options):
+        assert context.providers == explicit
+        assert not options["provider_chain_overrides"]
+        return ParseResult({}, "正文", {"validation": {"pass": True}}, {
+            key: explicit for key in ("result_document", "result_markdown", "result_audit", "result_manifest")
+        })
+
+    monkeypatch.setattr(parse_service, "run_core_pipeline", fake_pipeline)
+    monkeypatch.setattr(sys, "argv", [
+        "run_pipeline", str(pdf), "--project-root", str(tmp_path), "--output-root", str(tmp_path / "out"),
+        "--provider-config", str(explicit),
+    ])
+    assert run_pipeline.main() == 0
+
+
+def test_ordinary_cli_reports_audit_failure_and_uses_unique_generated_ids(tmp_path, monkeypatch, capsys):
+    from datetime import datetime, timezone
+
+    from pdffast import OutputValidationError
+    from scripts import run_pipeline
+
+    pdf = tmp_path / "fixture.pdf"
+    pdf.write_bytes(b"%PDF-fixture")
+    ids = []
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
+
+    class FakeParser:
+        def parse(self, path, *, run_id, case_id):
+            ids.append(run_id)
+            raise OutputValidationError("故障注入")
+
+    monkeypatch.setattr(run_pipeline, "PDFFastParser", lambda **kwargs: FakeParser())
+    monkeypatch.setattr(run_pipeline, "datetime", Clock)
+    monkeypatch.setattr(sys, "argv", ["run_pipeline", str(pdf)])
+    assert run_pipeline.main() == run_pipeline.main() == 2
+    assert ids[0] != ids[1]
+    err = capsys.readouterr().err
+    assert err.count("Status: AUDIT_FAILED") == 2
+    assert "Traceback" not in err

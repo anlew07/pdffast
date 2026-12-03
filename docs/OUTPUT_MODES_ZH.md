@@ -1,16 +1,14 @@
 # 输出模式说明
 
-PDFFast 的 `output_mode` 只控制调用方能看到哪些产物路径，不改变解析算法、质量阈值、
-Provider escalation 顺序或 Frozen route。无论选择哪种模式，稳定业务结果都写入本次运行的
-`result/` 目录。
+PDFFast 的输出模式控制公开路径和诊断文件的保留范围。各模式共用同一套解析、质量判断和工具回退逻辑，业务结果都写入本次运行的 result/ 目录。
 
 ## 三种模式
 
 | 模式 | 适用场景 | `result.artifacts` 公开内容 |
 |---|---|---|
 | `minimal` | 日常业务调用、批处理、服务接入 | `result/` 下的稳定结果，锁定解析另公开执行证据 |
-| `diagnostic` | 联调、偶发失败定位、Provider 排查 | 稳定结果及 `pipeline_log` |
-| `full` | 迁移回归、算法调试、完整证据审查 | 稳定结果、日志和全部旧 Stage 路径 |
+| `diagnostic` | 联调、偶发失败定位、Provider 排查 | 稳定结果及运行日志 |
+| `full` | 迁移回归、算法调试、完整证据审查 | 稳定结果、日志和内部产物路径 |
 
 默认模式是 `minimal`。推荐业务系统只依赖以下稳定键：
 
@@ -38,11 +36,15 @@ result_manifest
     manifest.json              # 本次公开结果索引
   diagnostics/
     logs/
-      pipeline.log             # Stage、Provider stdout/stderr 和 Python 日志
-  01_stage1/ ... 10_2_1/       # 内部兼容产物
+      pipeline.log             # 解析过程、工具标准输出和 Python 日志
+  01_stage1/ ... 10_2_1/       # 过程数据和诊断文件
 ```
 
-各模式保留内部产物供诊断和回放。`minimal` 收窄普通解析的公开路径范围；锁定解析仍交付合同所需的证据。
+- 最小模式为每次运行单独保存补解析 PNG，完整成功后回收这些图片。失败或部分成功时，已生成的补解析图片保留用于排查。历史运行目录按原有策略保留。
+- 最小模式只在 result/ 写一份结构化文档、Markdown 和审计结果，跳过质量探针图片，以及表格、正文流、证据、质量判断和补解析计划的 Markdown 视图。跨页段落的诊断 JSON 也只在诊断和完整模式生成。最小模式的结构化文档使用紧凑 JSON，字段和内容与其他模式相同。
+- 最小模式的逐任务 JSON 在 selected_canonical 保存一份选中结果。接受该结果的尝试保留工具、状态和诊断数据，复用这份内容。失败尝试仍保留自身的规范化结果。
+- 最小模式的规范文档在 `fallback_overlays` 保存回退正文。原生记录通过 `fallback_task_ids` 引用对应任务。
+- 诊断模式和完整模式保留详细的逐任务字段、补解析图片、探针裁图、诊断 Markdown 和结果快照。完整模式还会公开内部产物路径。
 
 ## 使用方式
 
@@ -61,13 +63,13 @@ print(result.artifacts["result_markdown"])
 print(result.artifacts["pipeline_log"])
 ```
 
-若要临时让 Stage 输出直接显示在当前终端，可设置 `capture_output=False`。业务运行不建议关闭
-捕获，否则旧 Stage 和第三方 Provider 的输出可能干扰调用进程日志。
+若要让解析过程的输出直接显示在当前终端，可设置 `capture_output=False`。业务运行不建议关闭
+捕获，否则解析过程和第三方工具的输出可能干扰调用进程日志。
 
 ## 失败定位
 
 解析失败会抛出 `ParseExecutionError`，其 `run_dir` 指向本次运行目录，`log_path` 指向
-`diagnostics/logs/pipeline.log`。日志记录失败前已经产生的 Stage/Provider 输出；Python 异常链
+`diagnostics/logs/pipeline.log`。日志记录失败前已经产生的解析过程和工具输出；Python 异常链
 仍通过 `raise ... from ...` 保留，调用方可使用标准异常日志记录 traceback。
 
 日常生产建议使用 `minimal`；需要持续收集内部日志路径时使用 `diagnostic`；只有排查解析逻辑

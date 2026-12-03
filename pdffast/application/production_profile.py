@@ -1,28 +1,29 @@
-"""Load the trusted inputs for one locked parse or preflight."""
+"""加载单次锁定配置的解析或预检所需的可信输入。"""
 
 from __future__ import annotations
 
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from importlib.resources import files
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from pdffast.config import ParserConfig
+from pdffast.config import (
+    PROVIDER_CONFIG_FILENAME, ROUTE_CANDIDATES_PATH, ParserConfig, configuration_directory, resolve_profile_path,
+)
 from pdffast.errors import ConfigurationError
 from pdffast.fallback.policy import validate_candidates
-from pdffast.providers.profiles import apply_production_profile, decode_config_json
-from pdffast.providers.registry import (
+from pdffast.fallback.router import output_contract_for_route
+from pdffast.providers.runtime.profiles import apply_production_profile, decode_config_json, decode_provider_config
+from pdffast.providers.runtime.registry import (
     ProviderRegistry,
     validate_runtime_provider_closure,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-CANDIDATES = "frozen/stage9_route_candidates_prod_v001.json"
 
-# Adapter bindings identify shipped code. The profile alone chooses the allowed set.
+# 适配器绑定确定随包提供的实现，允许启用的集合仅由配置档决定。
 BUILTIN_KINDS = {
     "rapidocr_ch_light": "rapidocr",
     "paddleocr_v5_mobile": "paddleocr_text",
@@ -63,28 +64,27 @@ def load_production_profile(config: ParserConfig) -> ProductionProfile:
     if config.provider_profile is None:
         raise ConfigurationError("provider_profile is required for production locking")
     for option in (
-        "provider_chain_overrides", "provider_configs", "provider_plugins", "registry", "normalizer"
+        "provider_chain_overrides", "provider_configs", "provider_plugins", "registry", "normalizer",
+        "provider_config_path",
     ):
         if getattr(config, option) is not None:
             raise ConfigurationError(f"provider_profile cannot be combined with {option}")
     environment = MappingProxyType(dict(os.environ))
     try:
         root = Path(config.project_root or ROOT).expanduser().resolve()
-        profile_path = (root / Path(config.provider_profile).expanduser()).resolve()
-        config_dir = root / "configs" if config.project_root is not None else files("pdffast.resources.configs")
-        providers_path = config_dir.joinpath("providers.json")
-        candidates_path = config_dir.joinpath(*CANDIDATES.split("/"))
+        profile_path = resolve_profile_path(root / Path(config.provider_profile).expanduser())
+        config_dir = configuration_directory(config.project_root)
+        providers_path = config_dir.joinpath(PROVIDER_CONFIG_FILENAME)
+        candidates_path = config_dir.joinpath(*ROUTE_CANDIDATES_PATH.parts)
         profile_bytes = profile_path.read_bytes()
         profile = decode_config_json(profile_bytes)
         providers_bytes = providers_path.read_bytes()
-        payload = decode_config_json(providers_bytes)
+        payload = decode_provider_config(providers_bytes)
         if payload.get("provider_chain_overrides") is not None:
             raise ValueError("provider_profile cannot be combined with providers.json overrides")
         configs, chains = apply_production_profile(payload["providers"], profile)
         allowed = tuple(profile["enabled_providers"])
         plugins = payload.get("plugins", {})
-        if not isinstance(plugins, dict):
-            raise TypeError("plugins must be an object")
         for name in allowed:
             kind = configs[name].get("kind")
             if payload["providers"][name].get("runtime_enabled") is not True:
@@ -105,6 +105,7 @@ def load_production_profile(config: ParserConfig) -> ProductionProfile:
         validate_runtime_provider_closure(
             {"tasks": [
                 {"task_id": route, "capability_route": route,
+                 "output_contract": output_contract_for_route(route),
                  "provider_chain": [{"provider": name} for name in chain]}
                 for route, chain in chains.items()
             ]},

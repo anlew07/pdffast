@@ -1,4 +1,4 @@
-"""Stable filesystem contract for one PDFFast pipeline run."""
+"""单次 PDFFast 解析使用的产物路径。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class ResultArtifactPaths:
-    """Public results and their existing internal assembly snapshots."""
+    """公开结果和诊断用的组装快照。"""
 
     dir: Path
     document_json: Path
@@ -21,7 +21,7 @@ class ResultArtifactPaths:
 
 @dataclass(frozen=True)
 class NativeArtifactPaths:
-    """Native observations and recovered document structure."""
+    """原生页面证据和恢复出的文档结构。"""
 
     profile: Path
     snapshot: Path
@@ -33,7 +33,7 @@ class NativeArtifactPaths:
 
 @dataclass(frozen=True)
 class ObservabilityArtifactPaths:
-    """Evidence, decisions, execution plans, rendering, and audit records."""
+    """证据、判断、执行计划、渲染和审计记录。"""
 
     evidence: Path
     quality: Path
@@ -47,7 +47,7 @@ class ObservabilityArtifactPaths:
 
 @dataclass(frozen=True)
 class DiagnosticArtifactPaths:
-    """Debug views, probes, task inputs, and the captured runtime log."""
+    """诊断视图、探针裁图、任务输入和运行日志。"""
 
     text_flow_dir: Path
     probe_crops_dir: Path
@@ -57,7 +57,7 @@ class DiagnosticArtifactPaths:
 
 @dataclass(frozen=True)
 class ProviderArtifactPaths:
-    """Persisted Provider evidence at the historical execution location."""
+    """补解析工具执行时落盘的证据。"""
 
     execution_dir: Path
     raw_dir: Path
@@ -73,13 +73,13 @@ class ProviderArtifactPaths:
         return self.selected_dir / f"{task_id}.json"
 
     def normalized_prediction(self, task_id: str) -> Path:
-        """Normalized attempts are embedded in the selected wrapper, not a second file."""
+        """规范化的尝试记录存放在选中结果中。"""
         return self.selected_prediction(task_id)
 
 
 @dataclass(frozen=True)
 class ArtifactPaths:
-    """Existing physical paths; flat attributes remain compatibility aliases."""
+    """产物的实际路径，保留已有的扁平属性。"""
 
     profile: Path
     snapshot: Path
@@ -227,6 +227,6 @@ class ArtifactPaths:
         )
 
     def as_dict(self) -> dict[str, Path]:
-        """Return a defensive, field-ordered mapping of artifact names to paths."""
+        """按字段顺序返回产物名称和路径，避免调用方修改原对象。"""
 
         return asdict(self)

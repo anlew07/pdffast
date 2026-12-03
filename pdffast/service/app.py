@@ -1,10 +1,10 @@
 """
-PDFFast HTTP Adapter。
+PDFFast 的 HTTP 适配器。
 
 注意：
 
-这里属于 service adapter，
-不是 PDFFast Core。
+本模块负责服务端接入。
+解析逻辑由 PDFFast Core 提供。
 
 职责只有：
 
@@ -45,12 +45,12 @@ from pdffast.runtime import cancellable_parse
 from pdffast import (
     PDFFastError,
     PDFFastParser,
-    ParseExecutionError,
+    ExecutionTimeoutError,
 )
 
 
 # ============================================================
-# Config
+# 服务配置
 # ============================================================
 
 PROJECT_ROOT = Path(
@@ -69,7 +69,7 @@ OUTPUT_ROOT = Path(
 
 
 # ============================================================
-# Response
+# 服务响应
 # ============================================================
 
 
@@ -81,7 +81,7 @@ class ParseResponse(BaseModel):
     """
     对业务系统公开的稳定 HTTP 契约。
 
-    不暴露 Stage1 / Stage9 等内部实现。
+    对接方只依赖稳定的公开字段。
     """
 
     schema_version: str = "1.0"
@@ -96,7 +96,7 @@ class ParseResponse(BaseModel):
 
 
 # ============================================================
-# App
+# 应用入口
 # ============================================================
 
 def _cleanup_budget() -> float:
@@ -112,8 +112,8 @@ async def service_lifespan(application: FastAPI):
     try:
         yield
     finally:
-        # Uvicorn cancels HTTP tasks after its graceful window, then sends the
-        # lifespan shutdown event. Retain ownership until parse cleanup ends.
+        # Uvicorn 在优雅关停时段结束后取消 HTTP 任务，再发出生命周期关闭事件。
+        # 服务持续持有解析任务，直到清理完成。
         active = dict(application.state.parse_operations)
         for cancelled, _ in active.values():
             cancelled.set()
@@ -136,7 +136,7 @@ app.state.parse_operations = {}
 
 
 # ============================================================
-# Parser Factory
+# 解析器工厂
 # ============================================================
 
 
@@ -155,7 +155,7 @@ def create_parser() -> PDFFastParser:
 
 
 # ============================================================
-# Health
+# 健康检查
 # ============================================================
 
 
@@ -176,7 +176,7 @@ def health() -> HealthResponse:
 
 
 # ============================================================
-# Parse
+# 解析接口
 # ============================================================
 
 
@@ -265,26 +265,11 @@ def _parse_pdf_sync(
         except HTTPException:
             raise
 
-        except ParseExecutionError as exc:
-            raise HTTPException(
-                status_code=500,
-                detail={
-                    "error_type": (
-                        "ParseExecutionError"
-                    ),
-                    "message": str(exc),
-                },
-            ) from exc
-
         except PDFFastError as exc:
+            contract = exc.to_contract(run_id=run_id)
             raise HTTPException(
-                status_code=500,
-                detail={
-                    "error_type": (
-                        type(exc).__name__
-                    ),
-                    "message": str(exc),
-                },
+                status_code=504 if isinstance(exc, ExecutionTimeoutError) else 500,
+                detail={**contract, "error_type": type(exc).__name__, "message": contract["error"]["message"]},
             ) from exc
 
         finally:
@@ -292,12 +277,12 @@ def _parse_pdf_sync(
 
 @app.post("/parse", response_model=ParseResponse)
 async def parse_pdf(file: UploadFile = File(...)) -> ParseResponse:
-    """Preserve the synchronous calculation, with scoped shutdown cancellation.
+    """保留同步解析，并在服务关停期间按任务取消。
 
-    Uvicorn first grants requests its configured graceful shutdown window.
-    Cancellation after that window stops this parse at a safe checkpoint and
-    unblocks isolated Worker waits. In-process native calls must return before
-    they can observe cancellation; no unsafe Python-thread termination is used.
+    Uvicorn 先为请求保留已配置的优雅关停时间。
+    在这段时间后发出的取消会使解析在安全检查点停止，
+    并解除隔离 Worker 的等待。进程内原生调用必须返回后才能
+    观察取消信号，以免强行中止 Python 线程。
     """
     cancelled = threading.Event()
     run_id = f"api_{uuid4().hex}"
@@ -308,7 +293,7 @@ async def parse_pdf(file: UploadFile = File(...)) -> ParseResponse:
         def completed(task):
             active.pop(task, None)
             if not task.cancelled():
-                task.exception()  # Observe failures even if the HTTP task was cancelled twice.
+                task.exception()  # 即使 HTTP 任务被重复取消，仍应读取解析失败。
         operation.add_done_callback(completed)
         try:
             return await asyncio.shield(operation)
@@ -317,7 +302,7 @@ async def parse_pdf(file: UploadFile = File(...)) -> ParseResponse:
             try:
                 await asyncio.shield(operation)
             except BaseException:
-                # The interrupted parse logs its own failure and cleans up in
-                # finally. The HTTP task must preserve cancellation, not 200.
+                # 被中断的解析自行记录失败，并在 finally 中清理。
+                # HTTP 任务继续传播取消，不返回 200。
                 pass
             raise

@@ -137,7 +137,7 @@ def test_candidate_profile_uses_mineru_for_layout():
 
 def test_indra_machine_code_conflicting_long_numbers_are_suppressed(tmp_path):
     """Indra and RapidOCR use the same conservative numeric conflict policy."""
-    from pdffast.render._stage10_renderer import render_machine_code_safety_block
+    from pdffast.render.spatial import render_machine_code_safety_block
 
     manifest = tmp_path / "manifest.json"
     result_path = tmp_path / "result.json"

@@ -1,4 +1,4 @@
-"""Confirm a recovered document title region without assigning page ownership."""
+"""确认恢复出的文档标题区域及其锚点页。"""
 
 from __future__ import annotations
 
@@ -24,8 +24,8 @@ class DocumentAnchorAdmissionDecision:
 
 
 def _candidate_ref(index: int, candidate: RecoveredHeadingCandidate) -> str:
-    # E4C assigns refs by input order. Admission only resolves those refs;
-    # it does not rerun heading detection or proposal grouping.
+    # 结构建议按输入顺序分配引用，标题接纳只解析这些引用，
+    # 无需重新检测标题或对建议分组。
     return f"p{candidate.page_number:04d}:{candidate.task_id}:{index:04d}"
 
 
@@ -81,7 +81,7 @@ def admit_recovered_document_anchors(
     proposals: Iterable[RecoveredSectionProposal],
     candidates: Iterable[RecoveredHeadingCandidate],
 ) -> tuple[DocumentAnchorAdmissionDecision, ...]:
-    """Admit only an unopposed, coherent document title group on its own page."""
+    """仅接纳本页上没有竞争候选且结构连贯的文档标题组。"""
     candidates_by_ref = {
         _candidate_ref(index, item): item for index, item in enumerate(candidates)
     }

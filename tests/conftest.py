@@ -110,3 +110,24 @@ def v3_pipeline_inputs() -> dict:
         "selected_index": selected_index,
         "selected_predictions": selected_predictions,
     }
+
+
+@pytest.fixture
+def canonical_content_snapshot():
+    """仅忽略允许更新的回退状态字段，完整比对正文和内容来源。"""
+    from copy import deepcopy
+
+    def snapshot(document: dict) -> dict:
+        content = deepcopy({
+            key: document[key] for key in ("sections", "pages", "records", "fallback_overlays", "summary")
+        })
+        for record in content["records"]:
+            record.get("stage10_resolution", {}).pop("runtime_outcome", None)
+        for items in content["fallback_overlays"].values():
+            for overlay in items:
+                for key in ("attempt_count", "escalated", "runtime_outcome", "source_content_preserved", "merge_note"):
+                    overlay.pop(key, None)
+        content["summary"].pop("runtime_outcome_counts", None)
+        return content
+
+    return snapshot

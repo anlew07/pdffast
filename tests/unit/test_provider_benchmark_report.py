@@ -80,6 +80,33 @@ def test_mismatched_run_is_rejected(tmp_path):
         build_report(manifest=manifest, prediction_files=runs, out=tmp_path / "out")
 
 
+def test_changed_input_bytes_reject_legacy_prediction(tmp_path):
+    manifest, runs = sample(tmp_path)
+    rows = [json.loads(line) for line in runs[0].read_text().splitlines()]
+    image = manifest.parent / "assets/one.png"
+    rows[0].update(input_type=".png", input_sha256=hashlib.sha256(image.read_bytes()).hexdigest())
+    lines(runs[0], rows)
+    image.write_bytes(b"replacement")
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="asset fingerprint mismatch"):
+        build_report(manifest=manifest, prediction_files=runs, out=out)
+    assert not out.exists()
+
+
+def test_report_validates_image_even_when_provider_used_paired_pdf(tmp_path):
+    manifest, runs = sample(tmp_path)
+    image = manifest.parent / "assets/one.png"
+    receipt = runs[0].parent / "run_manifest.json"
+    metadata = json.loads(receipt.read_text())
+    metadata["input_assets"] = {
+        "case_001:p003": {"image": hashlib.sha256(image.read_bytes()).hexdigest()},
+    }
+    receipt.write_text(json.dumps(metadata))
+    image.write_bytes(b"replacement")
+    with pytest.raises(ValueError, match="asset fingerprint mismatch"):
+        build_report(manifest=manifest, prediction_files=runs, out=tmp_path / "out")
+
+
 def test_duplicate_predictions_are_rejected(tmp_path):
     manifest, runs = sample(tmp_path)
     with pytest.raises(ValueError, match="duplicate prediction"):

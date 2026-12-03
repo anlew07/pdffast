@@ -75,7 +75,7 @@ assert hashlib.sha256(encoded).hexdigest() == report["effective_config_fingerpri
 
 使用 Python JSON 数据类型。对象键排序，数组顺序保留，缺省字段与显式 `null` 依照报告本身编码。配置加载拒绝重复键与非标准数值。有效 Provider 配置先按 registry 的路径规则展开，路径规范为绝对路径且保留虚拟环境解释器链接的调用语义。环境选项与有效 Provider 配置的内部哈希使用同一规范化规则。每次锁定预检加载 Profile 时捕获一次进程环境。锁定路径、Provider 配置变量、隔离 Provider 的元数据探测、依赖探测与执行都使用该快照。隔离 Provider 接收已解析的环境覆盖值。Core 在进入流水线和发布 manifest 前核对影响结果的当前进程环境摘要，变化使执行失败。环境摘要纳入以下前缀的实际键值对，`MINERU_`、`INDRA_`、`ORT_`、`OMP_`、`MKL_`、`OPENBLAS_`、`VECLIB_`、`HF_`、`HUGGINGFACE_`、`TRANSFORMERS_`、`TORCH_`、`PYTORCH_`、`CUDA_`、`MPS_`、`UV_`、`DYLD_`、`LD_`。
 
-`fingerprint_input` 固定包含 Schema 版本、两份原始配置哈希、冻结候选文件原始哈希、允许名单、四条路线、适配器及 normalizer 绑定、每个已启用 Provider 的有效配置哈希、源码身份、解析选项、运行时身份、主机运行时信息及相关环境变量哈希。主环境和隔离环境的可读包版本清单各自归一化为包名到版本的映射，再提供清单哈希及关键包版本。Native 依赖另列为 `core_dependencies`，预检同时核对其包导入位置。隔离 Provider 的依赖探测和执行使用与元数据探测一致的 Python 隔离模式。运行时身份纳入模型 revision、安装清单或本地配置摘要与验证级别。供诊断的探测结论、路径字段 `profile_path` / `providers_config_path`、Git dirty 布尔值及输出目录、run ID、输出模式、日志捕获设置在指纹输入之外。当前 `rapidocr_workers` 只在配置及上下文流转，执行器按既有 wave 执行，因此它也在指纹输入之外。
+`fingerprint_input` 固定包含 Schema 版本、两份原始配置哈希、冻结候选文件原始哈希、允许名单、四条路线、适配器及 normalizer 绑定、每个已启用 Provider 的有效配置哈希、源码身份、解析选项、运行时身份、主机运行时信息及相关环境变量哈希。主环境和隔离环境的可读包版本清单各自归一化为包名到版本的映射，再提供清单哈希及关键包版本。Native 依赖另列为 `core_dependencies`，预检同时核对其包导入位置。隔离 Provider 的依赖探测和执行使用与元数据探测一致的 Python 隔离模式。运行时身份纳入模型 revision、安装清单或本地配置摘要与验证级别。供诊断的探测结论、路径字段 `profile_path` / `providers_config_path`、Git dirty 布尔值及输出目录、run ID、输出模式、日志捕获设置在指纹输入之外。当前 `rapidocr_workers` 只接受 `1`，保持现有执行行为，因此它在指纹输入之外。
 
 `source_sha256` 对实际加载的 PDFFast 包目录下所有 `*.py`，以及 Git checkout 中的生产 CLI 入口 `scripts/run_pipeline.py`，建立相对 POSIX 路径到文件内容 SHA-256 的有序映射后求哈希。非 Git 安装包若不包含独立 CLI，则只纳入已加载包源码。各算法 SHA-256 仍只对包内 Native、Evidence、Quality、Fallback、Canonical、Renderer、Audit 与结构重协调源文件分别分组。内容指纹包含包内及 CLI 入口的未提交源码改动，即使 HEAD 一致也会改变 `source_sha256` 和有效配置指纹。Git 身份绑定已加载包所在 checkout，独立于调用进程继承的 Git 仓库变量。`source_dirty` 取该 checkout 的 `pdffast/`、`configs/`、`scripts/run_pipeline.py`、`pyproject.toml` 与 `uv.lock` 路径的 Git 状态；并将 CLI 实际字节与 HEAD 中的文件直接比较，避免 `assume-unchanged` / `skip-worktree` 隐藏修改。`source_dirty` 标签本身仍是诊断字段，不进入有效指纹；但 CLI 内容本身已经进入 `source_sha256`。发布门禁还应核对整个 checkout。源码字节、路径及分组一致时，`source_sha256` 跨提交保持相同。发布 Commit 改变时，内外层 `pdffast_commit` 同步改变，纳入指纹的 Commit 使有效指纹随之改变。来自另一个 checkout 的配置与已加载包的代码身份分别追踪。生产环境应在不可变部署中启动新解释器，并保持输入 PDF、运行时、模型、环境变量和依赖在预检及解析期间稳定。包版本清单验证元数据，第三方包源码、原生库和权重目录的完整物理证明需要部署侧完整性控制。
 
@@ -83,12 +83,12 @@ assert hashlib.sha256(encoded).hexdigest() == report["effective_config_fingerpri
 
 ## 模型与环境
 
-在安装或更新 Indra / MinerU 模型后，必须在目标部署 checkout 中执行一次 `python -B scripts/freeze_production_assets.py`。脚本只读取本地模型，不下载或修改模型文件；它校验 Indra 安装 Manifest 的 SHA，并为两个模型目录生成只读的 `model_assets_manifest.json`。普通预检将清单 SHA、模型文件 SHA 声明和文件 stat 纳入运行时身份，并在 Provider 创建、Worker 启动、每次执行前后及关闭时重新比较 stat。这样不需要每次解析重复读取 GB 级权重。正式发布验收另执行 `python -B -m pdffast.preflight --project-root "$PWD" --provider-profile "$PROFILE" --verify-assets --json`，显式重算所有冻结模型文件的 SHA-256。模型文件发生任何常规替换或修改后，必须重新冻结并重新批准身份。
+在安装或更新 Indra / MinerU 模型后，必须在目标部署 checkout 中执行一次 `python -B scripts/freeze_production_assets.py`。脚本只读取本地模型，不下载或修改模型文件；它校验 Indra 安装 Manifest 的 SHA，并为两个模型目录生成只读的 `model_assets_manifest.json`。普通预检将清单 SHA、模型文件 SHA 声明和文件 stat 纳入运行时身份，并在 Provider 创建、Worker 启动、每次执行前后及关闭时重新比较 stat。这样不需要每次解析重复读取 GB 级权重。正式发布验收另执行 `python -B -m pdffast.preflight --project-root "$PWD" --provider-profile "$PROFILE" --verify-assets --json`，显式重算所有冻结模型文件的 SHA-256。搬迁造成文件属性变化时，该命令仍可校验内容，并检查校验过程中模型未被替换。常规解析继续使用目标环境冻结的文件属性，安装、迁移或更新后须在目标环境重新冻结并批准部署身份。
 
 | Provider | 预检依据 | 模型字节验证 |
 | --- | --- | --- |
 | Indra | checkout 独立 Python、`indra-ocr` 版本、安装 Manifest、不可变 revision，以及由 `scripts/freeze_production_assets.py` 生成的 SHA-256 + 文件 stat 清单 | `FROZEN_SHA256_AND_STAT`。普通预检只比较文件 stat，不重复读取全部权重；发布验证使用 `--verify-assets` 重算 SHA-256 |
-| RapidOCR | 主 Python 中的 RapidOCR 与 ONNX Runtime、固定 Det/Rec/Cls 权重，各自 SHA-256 和实际 engine 绑定 | `SHA256_VERIFIED` |
+| RapidOCR | 与 Core 使用同一 Python 环境的常驻 RapidOCR Worker、ONNX Runtime、固定 Det/Rec/Cls 权重及 SHA-256；运行期间检查权重文件属性 | `SHA256_VERIFIED` |
 | MinerU | checkout 独立 Python、MinerU/Torch/Torchvision、离线选项、冻结的 `mineru.json` 字节快照、revision，以及由 `scripts/freeze_production_assets.py` 生成的 SHA-256 + 文件 stat 清单 | `FROZEN_SHA256_AND_STAT`。普通预检只比较文件 stat；发布验证使用 `--verify-assets` 重算 SHA-256 |
 
 `READY` 表示该级别的身份与文件检查通过。其他状态为 `NOT_READY`、`NOT_INSTALLED`、`MISCONFIGURED`、`IDENTITY_UNVERIFIED`、`CHECK_ERROR`。选择缺少 V1 运行时身份验证器的适配器会使严格预检失败。部署策略如要求所有模型权重字节经过深度证明，应在安装或发布阶段另行校验 Indra 和 MinerU 的文件完整性。

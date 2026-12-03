@@ -8,7 +8,7 @@
 
 共同入口 `ParseService.parse` 在 Provider 配置加载和 Native 分析之前，以 1 MiB 分块读取实际输入文件，计算 SHA-256，累计实际读到的字节数。HTTP 上传临时文件与直接 Parser 调用均经过该入口。不保存原始 PDF 副本，也不记录 PDF 内容。
 
-使用现有 `ArtifactPaths.result.manifest_json`，即 `<output_root>/<run_id>/result/manifest.json`，先保存 run_id 和 input 元数据；配置或 Pipeline 随后失败时，这份记录仍在。通过 `PipelineContext.input_metadata` 直接传对象，最终结果写出时保留同一 input 字段。不为后续计算回读 Manifest。
+普通入口先在 `<output_root>/<run_id>/result/audit.json` 保存 run_id、`NOT_RUN` 状态和输入元数据。配置或 Pipeline 提前失败时保留这份记录，验收失败时由失败报告保留输入信息。Pipeline 通过 `PipelineContext.input_metadata` 接收同一份元数据，验收通过后将其写入最终 `result/manifest.json` 的 `input` 字段。
 
 示例结构：
 

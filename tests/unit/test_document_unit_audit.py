@@ -157,3 +157,61 @@ def test_empty_title_parts_fail_audit() -> None:
     result = _result(doc)
     assert result["status"] == "FAIL"
     assert any("title_parts must be nonempty" in error for error in result["errors"])
+
+
+@pytest.mark.parametrize("with_unit", [False, True])
+def test_document_body_can_quote_boundary_markers(with_unit: bool) -> None:
+    doc = _doc(_unit()) if with_unit else _doc()
+    doc["records"][0]["text"] = (
+        "Ordinary text quoting <!-- pdffast-document-unit: example.\n"
+        "【PDFFast文档边界结束】"
+    )
+    result = _result(doc)
+    assert result["status"] == "PASS"
+    assert result["rendered_markers"] == int(with_unit)
+
+
+def test_empty_document_units_do_not_render_markdown_again(monkeypatch) -> None:
+    doc = _doc()
+    markdown, _ = build_rendered_document(doc)
+
+    def unexpected_render(_):
+        pytest.fail("empty document_units rendered the whole document again")
+
+    monkeypatch.setattr("pdffast.audit.document_units.build_rendered_document", unexpected_render)
+    assert _result(doc, markdown)["status"] == "PASS"
+
+
+def test_complete_marker_quoted_in_body_is_preserved() -> None:
+    doc = _doc(_unit())
+    quoted, _ = build_rendered_document(_doc(_unit("document:quoted", page=1)))
+    lines = quoted.splitlines()
+    start = next(index for index, line in enumerate(lines) if line.startswith("<!-- pdffast-document-unit:"))
+    end = lines.index("【PDFFast文档边界结束】", start)
+    doc["records"][0]["text"] = "\n".join(lines[start:end + 1])
+    result = _result(doc)
+    assert result["status"] == "PASS"
+    assert result["rendered_markers"] == 1
+    assert result["body_unchanged"] is True
+
+
+def test_document_unit_provenance_uses_the_exact_prediction_filename():
+    unit = _unit()
+    anchor = unit["anchor"]
+    task_id = anchor["candidate_refs"][0].split(":")[1]
+    anchor["evidence_refs"][-1] = f"selected_predictions/unrelated-{task_id}-suffix.json"
+    result = _result(_doc(unit))
+    assert result["status"] == "FAIL"
+    assert result["provenance_checked"] == 0
+
+
+def test_document_unit_provenance_accepts_candidate_ordinal_above_four_digits():
+    unit = _unit()
+    anchor = unit["anchor"]
+    original = anchor["candidate_refs"][0]
+    updated = f"{original.rsplit(':', 1)[0]}:10000"
+    anchor["candidate_refs"] = [updated]
+    anchor["evidence_refs"] = [updated if ref == original else ref for ref in anchor["evidence_refs"]]
+    result = _result(_doc(unit))
+    assert result["status"] == "PASS"
+    assert result["provenance_checked"] == 1

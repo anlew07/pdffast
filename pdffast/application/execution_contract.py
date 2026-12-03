@@ -1,4 +1,4 @@
-"""Build the stable Embedded execution handoff for one locked Core run."""
+"""为一次锁定配置的 Core 执行生成稳定的 Embedded 交付结果。"""
 
 from __future__ import annotations
 
@@ -16,9 +16,8 @@ REQUEST_SCHEMA_VERSION = "pdffast.execution.request.v1"
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _RUNTIME_IDENTITY_FIELDS = ("python", "package_inventory_sha256", "packages")
 
-
 def validate_execution_request(value: Any) -> dict[str, Any]:
-    """Validate the versioned request and return the same shape as plain dictionaries."""
+    """验证带版本的请求，并返回与普通字典相同的结构"""
     if not isinstance(value, Mapping) or set(value) != {"schema_version", "run_id", "input", "options"}:
         raise ConfigurationError("execution request has missing or unknown top-level fields")
     if value["schema_version"] != REQUEST_SCHEMA_VERSION:
@@ -57,7 +56,7 @@ def _warning(code: str, stage: str, message: str, **details: Any) -> dict[str, A
 
 
 def public_provider_runtime(runtime_by_provider: dict[str, Any]) -> dict[str, Any]:
-    """Expose Model identity and digests without local installation paths."""
+    """公开模型身份和摘要值，省略本地安装路径。"""
     model_fields = (
         "revision", "manifest_sha256", "tools_config_sha256", "asset_manifest_sha256",
         "asset_files_sha256", "configuration_files_sha256", "verification",
@@ -142,10 +141,10 @@ def build_execution_contract(
     execution_plan: Any,
     production_manifest: dict[str, Any],
 ) -> dict[str, Any]:
-    """Build the Embedded contract from already-validated production evidence.
+    """使用已通过校验的生产证据构建 Embedded 契约。
 
-    The root result/manifest.json is deliberately excluded from its own
-    artifact inventory to avoid a self-referential digest.
+    根目录下的 result/manifest.json 不列入自身的产物清单，
+    以免摘要计算引用自身。
     """
     artifacts = context.artifacts
     run_dir = Path(context.run_dir).resolve(strict=True)
@@ -161,8 +160,8 @@ def build_execution_contract(
     ):
         raise ValueError("locked execution requires a complete SHA-256 input identity")
 
-    # The start-of-run fingerprint is not an immutable snapshot. Re-read the
-    # source after all stages finish and before publishing the final manifest.
+    # 执行开始时的指纹只记录当时观察到的输入。
+    # 全部处理结束后、发布最终清单前，再读取源文件核对。
     final_input = fingerprint_input(Path(context.pdf))
     if (
         final_input.get("status") != "COMPLETE"

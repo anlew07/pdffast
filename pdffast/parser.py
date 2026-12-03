@@ -1,4 +1,4 @@
-"""Public, transport-agnostic PDFFast parser facade."""
+"""PDFFast 的公开解析入口，与传输方式无关。"""
 
 from __future__ import annotations
 
@@ -8,14 +8,14 @@ from pathlib import Path
 from typing import Any
 
 from pdffast.application.parse_service import ParseService
-from pdffast.config import ParserConfig
+from pdffast.config import DEFAULT_MAX_WALL_SECONDS, ParserConfig
 from pdffast.errors import ConfigurationError, is_execution_run_id
 from pdffast.result import ParseResult
 
 
 @dataclass
 class PDFFastParser:
-    """Public entry point for parsing PDFs."""
+    """解析 PDF 的公开入口。"""
 
     config: ParserConfig | None = None
     project_root: Path | None = None
@@ -28,9 +28,13 @@ class PDFFastParser:
     provider_plugins: dict[str, dict[str, str]] | None = None
     provider_chain_overrides: dict[str, list[str]] | None = None
     provider_profile: Path | None = None
+    max_wall_seconds: float = DEFAULT_MAX_WALL_SECONDS
+    provider_config_path: Path | None = None
 
     def _resolved_config(self) -> ParserConfig:
         config = self.config
+        if config is not None and self.provider_config_path is not None:
+            raise ConfigurationError("使用 ParserConfig 时，请在配置对象中指定 provider_config_path")
         if config is not None and (
             self.provider_profile is not None
             or config.provider_profile is not None and any(
@@ -53,6 +57,8 @@ class PDFFastParser:
                 provider_plugins=self.provider_plugins,
                 provider_chain_overrides=self.provider_chain_overrides,
                 provider_profile=self.provider_profile,
+                max_wall_seconds=self.max_wall_seconds,
+                provider_config_path=self.provider_config_path,
             )
         return config
 
@@ -62,7 +68,7 @@ class PDFFastParser:
     def parse_request(
         self, pdf_path: Path, request: Mapping[str, Any], *, case_id: str | None = None,
     ) -> ParseResult:
-        """Execute a versioned request with the deployment's locked Production Profile."""
+        """使用部署环境锁定的生产配置执行带版本的请求。"""
         try:
             config = self._resolved_config()
         except ConfigurationError as exc:

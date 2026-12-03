@@ -1,5 +1,7 @@
-"""Stateless Chinese presentation of the existing structured runtime events."""
+"""对现有结构化运行事件进行无状态的中文呈现。"""
 from __future__ import annotations
+
+from pdffast.errors import ConfigurationError
 
 import logging
 import os
@@ -63,7 +65,7 @@ PROVIDER_LABELS = {
 
 
 class ChineseRuntimeFormatter(logging.Formatter):
-    """Format record attributes without changing its JSON message or state."""
+    """格式化日志记录属性，同时保留原有 JSON 消息和状态。"""
 
     def format(self, record: logging.LogRecord) -> str:
         event = getattr(record, 'event', None)
@@ -140,10 +142,10 @@ class ChineseRuntimeFormatter(logging.Formatter):
 
 
 def log_mode() -> str:
-    """Read once when configuring a service handler or Worker."""
+    """在配置服务处理器或 Worker 时只读取一次。"""
     value = os.environ.get('PDFFAST_LOG_MODE', 'normal').strip().lower()
     if value not in {'quiet', 'normal', 'debug'}:
-        raise ValueError('PDFFAST_LOG_MODE must be quiet, normal or debug')
+        raise ConfigurationError('PDFFAST_LOG_MODE must be quiet, normal or debug')
     return value
 
 

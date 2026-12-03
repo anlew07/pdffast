@@ -5,7 +5,7 @@ from dataclasses import replace
 
 from pdffast.structure_reconciliation.adjudication import RecoveredSectionProposal
 from pdffast.structure_reconciliation.document_units import create_document_units, section_parent_map
-from pdffast.structure_reconciliation.page_relations import decide_adjacent_page_relation
+from pdffast.structure_reconciliation.page_relations import PageRelationEvidence, decide_adjacent_page_relation
 from pdffast.structure_reconciliation.preview import preview_reconciled_structure
 
 
@@ -82,7 +82,12 @@ def test_document_ranges_are_not_semantically_required_to_be_exclusive() -> None
 
 def test_boundary_edge_does_not_assign_whole_page() -> None:
     preview = preview_reconciled_structure(_native(None, None, None), (_proposal(2), _proposal(3)))
-    decision = decide_adjacent_page_relation(preview, 2, 3)
+    evidence = PageRelationEvidence(
+        kind="VERIFIED_DIFFERENT_DOCUMENT_IDENTIFIER",
+        left_page=2, right_page=3, refs=("fixture:verified-document-identifiers",),
+        detail="测试已确认的文档边界",
+    )
+    decision = decide_adjacent_page_relation(preview, 2, 3, corroborating_evidence=(evidence,))
     units = create_document_units(preview)
 
     assert decision.decision == "BOUNDARY"

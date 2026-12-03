@@ -2,32 +2,32 @@
 # -*- coding: utf-8 -*-
 
 """
-PDFFAST Stage 9.6.3 Runtime Escalation Policy Builder
-Version: 0.1.2
-Schema: 1.0
+PDFFast 运行时回退升级策略构建器
+版本：0.1.2
+数据结构版本：1.0
 
-Changes from v0.1.0
+相较 v0.1.0 的变化
 -------------------
-1) REGION no longer uses "structure_priority=high" as a reason to put Marker
-   first. None of the current enabled providers emits canonical relations, so
-   a structure-oriented hint cannot justify a heavier primary provider.
-2) Every REGION policy has an explicit terminal preservation fallback:
+1) REGION 不再因 structure_priority=high 将 Marker 排在首位。
+   当前启用的服务商均不输出规范语义关系，
+   因此不能仅凭结构提示选择成本更高的首选服务商。
+2) 每条 REGION 策略都显式保留终止时的源区域回退。
       PRESERVE_SOURCE_REGION_UNRESOLVED
-   If OCR/text recovery remains empty or operationally unusable after the
-   provider chain, the original region evidence is preserved instead of
-   treating the document content as lost.
-3) REGION OCR text is explicitly "enrichment", never a replacement for the
-   original visual region while canonical structure is unresolved.
-4) INLINE remains Marker-first in v0.1.1. The four DEV INLINE tasks have no
-   reliable upstream hint that separates the two cases where lighter OCR is
-   better from the two cases where Marker preserves more literal/math content.
-   Formula quality is still unevaluated, so v0.1.1 refuses to overfit a split
-   from DEV Ground Truth.
-5) PAGE OCR policy is unchanged.
-6) Stage8 LAYOUT_FALLBACK_REQUIRED is now routed through PAGE_DOCUMENT_LAYOUT_PARSE,
-   using layout-capable providers and a structure-channel acceptance contract.
+   若整条服务商链的 OCR 或文本恢复结果为空或无法使用，
+   保留原始区域证据，
+   以便文档内容仍可追溯。
+3) 只要规范结构尚未解析，REGION 的 OCR 文本仅用于补充
+   原始视觉区域。
+4) v0.1.1 的 INLINE 仍优先使用 Marker。开发集中的四个 INLINE
+   任务缺少可靠的上游区分线索，有两个更适合轻量 OCR，
+   另两个由 Marker 保留更多字面内容或数学内容。
+   公式质量尚未评估，因此 v0.1.1 不根据开发集的
+   人工标注结果拟合分流规则。
+5) 整页 OCR 策略沿用现有规则。
+6) 质量判定的 LAYOUT_FALLBACK_REQUIRED 走 PAGE_DOCUMENT_LAYOUT_PARSE，
+   使用支持版面解析的服务商，并按结构通道的契约验收。
 
-Runtime Ground Truth use remains forbidden.
+运行时不得读取人工标注的参考结果。
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ from pdffast.fallback.router import CapabilityPlan
 
 @dataclass(frozen=True)
 class ProviderExecutionPlan:
-    """Provider tasks selected by the current frozen routing policy."""
+    """当前固定路由策略选出的服务商任务。"""
 
     data: dict[str, Any]
 
@@ -108,10 +108,10 @@ def validate_provider_plan(plan: dict[str, Any]) -> None:
     if not isinstance(tasks, list):
         raise ValueError("Provider plan tasks missing or not a list")
     if not tasks:
-        # Stage 8 may fully account for native text without any fallback work.
-        # Accept only an explicitly consistent zero-task routing report, never
-        # missing data or a truncated plan. Stage 10 still builds/audits output
-        # from the actual native evidence; this is not a default parse success.
+        # 质量判定可能确认原生文本已覆盖需求，此时无需回退。
+        # 只接受明确且一致的零任务路由报告，拒绝缺失或截断的计划。
+        # 规范文档构建和审计仍依据实际的原生证据，
+        # 解析结果须通过这些检查后才算成功。
         summary = plan.get("summary")
         zero_counts = (
             "task_count", "routed_task_count", "unrouted_task_count",
@@ -324,10 +324,10 @@ def region_policy(task: dict[str, Any]) -> dict[str, Any]:
     conflict = bool(hints.get("conflicting_visual_signals"))
     continuous_tone = bool(hints.get("continuous_tone_present_hint"))
 
-    # v0.1.1 principle:
-    # structure/high visual complexity can justify keeping the source region
-    # and a richer fallback, but NOT a heavier primary provider because no
-    # enabled provider can currently satisfy canonical relation recovery.
+    # v0.1.1 的原则。
+    # 结构复杂或视觉密集时，可以保留源区域并准备更丰富的回退结果。
+    # 当前启用的服务商均无法提供规范的语义关系恢复，
+    # 因此复杂度本身不足以选用更重的首选服务商。
     if text_priority == "high":
         policy_class = "REGION_TEXT_FIRST"
         chain = [
@@ -657,7 +657,7 @@ def apply_provider_chain_overrides(
     report: dict[str, Any],
     overrides: dict[str, list[str]] | None,
 ) -> dict[str, Any]:
-    """Explicit per-route / per-policy chain selection; never consult Ground Truth."""
+    """按路由和策略显式选择服务商链，无需读取人工标注参考结果。"""
     if overrides is None or overrides == {}:
         return report
     if not isinstance(overrides, dict):
@@ -704,77 +704,16 @@ def apply_provider_chain_overrides(
 
 
 def make_markdown(report: dict[str, Any]) -> str:
-    s = report["summary"]
-
-    lines = [
-        "# Stage 9.6.3 Runtime Escalation Policy",
-        "",
-        f"Version: `{report['version']}` | Source file: `{report.get('source_file')}`",
-        "",
-        (
-            "This remains provisional until Stage 9.6.4 replay validation. "
-            "Ground Truth is forbidden from runtime decisions."
-        ),
-        "",
-        "## Summary",
-        "",
-        "```text",
-        f"Tasks                         {s['task_count']}",
-        f"Route counts                  {s['route_counts']}",
-        f"Policy class counts           {s['policy_class_counts']}",
-        f"First-provider counts         {s['first_provider_counts']}",
-        f"Terminal fallback counts      {s['terminal_fallback_counts']}",
-        f"Unresolved structure tasks    {s['unresolved_structure_task_count']}",
-        "```",
-        "",
-        "## Route policy",
-        "",
-        "```text",
-        "PAGE OCR",
-        "  rapidocr_ch_light -> mineru_local -> paddleocr_vl_16",
-        "",
-        "PAGE LAYOUT",
-        "  mineru_local -> marker_local -> docling_local",
-        "  acceptance requires text + explicit reading_blocks/tables",
-        "",
-        "REGION text-first",
-        "  rapidocr_ch_light -> paddleocr_v5_mobile -> marker_local",
-        "",
-        "REGION complex/generic",
-        "  rapidocr_ch_light -> marker_local",
-        "",
-        "REGION terminal fallback",
-        "  PRESERVE_SOURCE_REGION_UNRESOLVED",
-        "",
-        "INLINE",
-        "  marker_local -> rapidocr_ch_light -> paddleocr_v5_mobile",
-        "```",
-        "",
-        "## Revision rationale",
-        "",
-        (
-            "- REGION `structure_priority=high` no longer makes Marker primary. "
-            "No enabled provider currently emits canonical relations."
-        ),
-        (
-            "- REGION OCR is enrichment over a preserved source region. If all "
-            "provider attempts remain empty/unusable, the region is preserved "
-            "and explicitly marked unresolved instead of being dropped."
-        ),
-        (
-            "- INLINE is not split using DEV-specific patterns because current "
-            "upstream hints do not provide a reliable runtime discriminator."
-        ),
-        (
-            "- PAGE OCR remains unchanged because the frozen benchmark supports that route. "
-            "PAGE layout is a separate capability route and is not inferred from OCR success."
-        ),
-        "",
-    ]
-    if report.get("provider_chain_overrides"):
-        lines += ["## Explicit Provider chain overrides", ""]
-        for selector, names in report["provider_chain_overrides"].items():
-            lines.append(f"- {selector}: {' -> '.join(names)}")
+    """按照本次实际执行计划归并展示路由与候选链。"""
+    groups = Counter(
+        (task["capability_route"], tuple(item["provider"] for item in task["provider_chain"]))
+        for task in report["tasks"]
+    )
+    lines = ["# Provider 任务计划", "", f"任务数：{report['summary']['task_count']}", ""]
+    if groups:
+        lines += ["| 任务路由 | 生效的候选链 | 任务数 |", "| --- | --- | ---: |"]
+        for (route, chain), count in sorted(groups.items()):
+            lines.append(f"| {route} | {' → '.join(chain)} | {count} |")
         lines.append("")
     return "\n".join(lines)
 
@@ -786,7 +725,7 @@ def create_provider_execution_plan(
     provider_chain_overrides: dict[str, list[str]] | None = None,
     route_candidates: dict[str, Any] | None = None,
 ) -> ProviderExecutionPlan:
-    """Apply the frozen policy to a CapabilityPlan in memory."""
+    """在内存中将固定策略应用到 CapabilityPlan。"""
     candidates = route_candidates if route_candidates is not None else load_json(Path(route_candidates_path))
     validate_provider_plan(capability_plan.data)
     validate_candidates(candidates)
@@ -794,14 +733,17 @@ def create_provider_execution_plan(
     return ProviderExecutionPlan(apply_provider_chain_overrides(report, provider_chain_overrides))
 
 
-def write_provider_execution_plan(plan: ProviderExecutionPlan, output_dir: Path) -> None:
+def write_provider_execution_plan(
+    plan: ProviderExecutionPlan, output_dir: Path, *, include_markdown: bool = True,
+) -> None:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     write_json(output_dir / "runtime_escalation_policy.json", plan.data)
-    (output_dir / "runtime_escalation_policy.md").write_text(
-        make_markdown(plan.data),
-        encoding="utf-8",
-    )
+    if include_markdown:
+        (output_dir / "runtime_escalation_policy.md").write_text(
+            make_markdown(plan.data),
+            encoding="utf-8",
+        )
 
 
 def run_runtime_policy(
@@ -810,7 +752,7 @@ def run_runtime_policy(
     route_candidates_path: Path,
     output_dir: Path,
 ) -> dict[str, Any]:
-    """Run Stage 9.6.3 from the provider plan and frozen route candidates."""
+    """根据服务商计划和固定路由候选生成回退升级策略。"""
     provider_plan_path = Path(provider_plan_path)
     execution_plan = create_provider_execution_plan(
         CapabilityPlan(load_json(provider_plan_path)),

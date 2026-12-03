@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import sys
 from copy import deepcopy
 from pathlib import Path
+
+import pytest
 
 from pdffast.audit.structure_boundary import audit
 from pdffast.canonical.builder import build_document
@@ -18,7 +19,7 @@ from pdffast.native.text_flow import TextFlowResult
 from pdffast.quality.gate import QualityReport
 
 
-def _build_canonical(inputs: dict, root: Path) -> dict:
+def _build_canonical(inputs: dict, root: Path, **options) -> dict:
     return build_document(
         root / "native-flow.json",
         root / "quality-gate.json",
@@ -30,6 +31,7 @@ def _build_canonical(inputs: dict, root: Path) -> dict:
         native_flow_data=inputs["native_flow"],
         quality_data=inputs["quality_gate"],
         plan_data=inputs["capability_plan"],
+        **options,
     )
 
 
@@ -100,19 +102,12 @@ def test_structure_audit_accepts_v3_object_inputs(
     assert result["validation"]["pass"] is True
 
 
-def test_canonical_builder_loads_implementation_relative_to_installed_package(
+def test_canonical_builder_uses_normal_package_imports(
     tmp_path: Path, monkeypatch, v3_pipeline_inputs: dict,
 ) -> None:
     from pdffast.canonical import builder
 
-    isolated_package_file = tmp_path / "site-packages/pdffast/canonical/builder.py"
-    isolated_package_file.parent.mkdir(parents=True)
-    isolated_package_file.touch()
-    shutil.copyfile(
-        Path(builder.__file__).with_name("_stage10_builder.py"),
-        isolated_package_file.with_name("_stage10_builder.py"),
-    )
-    monkeypatch.setattr(builder, "__file__", str(isolated_package_file))
+    monkeypatch.setattr(builder, "__file__", str(tmp_path / "missing-package" / "builder.py"))
 
     document = builder.build_document(
         tmp_path / "native-flow.json",
@@ -129,6 +124,23 @@ def test_canonical_builder_loads_implementation_relative_to_installed_package(
 
     assert document["status"] == "CANONICAL_DOCUMENT_READY_FOR_LLM_RENDERING"
     assert document["summary"]["native_record_count"] == 2
+
+
+def test_render_and_audit_use_normal_package_imports(tmp_path, monkeypatch, v3_pipeline_inputs):
+    from pdffast.audit import structure_boundary
+    from pdffast.render import llm_ready
+
+    missing = str(tmp_path / "missing-package" / "implementation.py")
+    document = _build_canonical(v3_pipeline_inputs, tmp_path)
+    monkeypatch.setattr(llm_ready, "__file__", missing)
+    monkeypatch.setattr(structure_boundary, "__file__", missing)
+    llm_ready.validate_canonical(document)
+    markdown, manifest = llm_ready.build_rendered_document(document)
+    result = structure_boundary.audit(
+        v3_pipeline_inputs["native_flow"], v3_pipeline_inputs["quality_gate"],
+        document, manifest, markdown=markdown,
+    )
+    assert manifest["validation"]["pass"] and result["validation"]["pass"]
 
 
 def test_v3_runner_writes_only_declared_outputs(
@@ -155,10 +167,7 @@ def test_v3_runner_writes_only_declared_outputs(
     )
 
     expected = {
-        context.artifacts.result.canonical_snapshot,
-        context.artifacts.result.rendered_snapshot,
         context.artifacts.observability.render_manifest,
-        context.artifacts.observability.structure_audit,
         context.artifacts.result.document_json,
         context.artifacts.result.document_md,
         context.artifacts.result.audit_json,
@@ -166,6 +175,9 @@ def test_v3_runner_writes_only_declared_outputs(
     }
     actual = {path for path in context.run_dir.rglob("*") if path.is_file()}
     assert actual == expected
+    render = json.loads(context.artifacts.observability.render_manifest.read_text(encoding="utf-8"))
+    assert Path(render["inputs"]["canonical_document"]) == context.artifacts.result.document_json
+    assert Path(render["outputs"]["llm_ready_markdown"]) == context.artifacts.result.document_md
     assert "diagnostics" not in json.loads(context.artifacts.result.manifest_json.read_text(encoding="utf-8"))
     assert result["structure_audit"]["validation"]["pass"] is True
 
@@ -187,7 +199,7 @@ def test_cli_missing_pdf_does_not_advertise_unimplemented_artifact_mode() -> Non
 
 def test_only_verified_machine_code_counts_as_rendered_content(tmp_path, v3_pipeline_inputs):
 
-    from pdffast.render._stage10_renderer import MODE_REGION_TEXT
+    from pdffast.render.fallback import MODE_REGION_TEXT
 
     document = _build_canonical(v3_pipeline_inputs, tmp_path)
     document["sections"][0]["section_title"] = None
@@ -222,3 +234,480 @@ def test_only_verified_machine_code_counts_as_rendered_content(tmp_path, v3_pipe
             assert report["summary"]["has_usable_content"] is verified
             assert ("verified-decoded-value" in markdown) is verified
             assert "suppressed-numeric-candidate" not in markdown
+
+
+def _select_provider(inputs: dict, text: str = "实际识别结果") -> dict:
+    wrapper = inputs["selected_predictions"][0]
+    wrapper.update(
+        selected_provider="test_ocr",
+        selected_canonical={
+            "provider": {"name": "test_ocr"}, "status": "SUCCESS",
+            "text": {"availability": "AVAILABLE", "content": text, "raw_content": text},
+        },
+        terminal_fallback_applied=False, terminal_fallback_action=None,
+    )
+    wrapper.pop("runtime_outcome", None)
+    wrapper.pop("source_content_preserved", None)
+    return wrapper
+
+
+def _add_second_page(inputs: dict) -> None:
+    native = inputs["native_flow"]
+    native["page_count"] = 2
+    native["page_index"].append({"page_number": 2, "status": "NATIVE"})
+    native["sections"][0]["page_numbers"] = [1, 2]
+    inputs["capability_plan"]["page_count"] = 2
+    gate = inputs["quality_gate"]
+    gate["page_count"] = 2
+    gate["pages"].append({"page_number": 2, "decision": "NATIVE_PASS", "route": "NATIVE"})
+
+
+def test_duplicate_selection_index_entry_is_rejected(tmp_path, v3_pipeline_inputs):
+    index = v3_pipeline_inputs["selected_index"]
+    index["items"].append(dict(index["items"][0]))
+    index["task_count"] = 2
+
+    with pytest.raises(ValueError, match="selected-index.*task_id"):
+        _build_canonical(v3_pipeline_inputs, tmp_path)
+
+
+def test_selection_index_and_wrapper_must_agree(tmp_path, v3_pipeline_inputs):
+    wrapper = _select_provider(v3_pipeline_inputs)
+    v3_pipeline_inputs["selected_index"]["items"][0]["selected_provider"] = "different"
+    with pytest.raises(ValueError, match="selected_provider"):
+        _build_canonical(v3_pipeline_inputs, tmp_path)
+    v3_pipeline_inputs["selected_index"]["items"][0]["selected_provider"] = wrapper["selected_provider"]
+    wrapper["selected_canonical"]["provider"]["name"] = "different"
+    with pytest.raises(ValueError, match="selected_provider"):
+        _build_canonical(v3_pipeline_inputs, tmp_path)
+
+
+def test_region_task_cannot_attach_to_a_record_on_another_page(tmp_path, v3_pipeline_inputs):
+    _add_second_page(v3_pipeline_inputs)
+    v3_pipeline_inputs["capability_plan"]["tasks"][0]["page_number"] = 2
+    v3_pipeline_inputs["selected_predictions"][0]["page_number"] = 2
+
+    with pytest.raises(ValueError, match="region.*页"):
+        _build_canonical(v3_pipeline_inputs, tmp_path)
+
+
+def test_current_provider_attempts_supply_canonical_outcome(tmp_path, v3_pipeline_inputs):
+    wrapper = _select_provider(v3_pipeline_inputs)
+    wrapper["attempts"] = [{"provider": "first", "accepted": False}, {"provider": "test_ocr", "accepted": True}]
+    document = _build_canonical(v3_pipeline_inputs, tmp_path)
+    overlay = document["fallback_overlays"]["region_fallbacks"][0]
+
+    assert document["summary"]["runtime_outcome_counts"] == {"ACCEPTED": 1}
+    assert overlay["runtime_outcome"] == "ACCEPTED"
+    assert overlay["attempt_count"] == 2
+    assert overlay["escalated"] is True
+
+    wrapper["terminal_fallback_applied"] = True
+    wrapper["terminal_fallback_action"] = "PRESERVE_SOURCE_REGION_UNRESOLVED"
+    wrapper["selected_provider"] = wrapper["selected_canonical"] = None
+    wrapper["attempts"] = []
+    terminal = _build_canonical(v3_pipeline_inputs, tmp_path)
+    overlay = terminal["fallback_overlays"]["region_fallbacks"][0]
+    assert terminal["summary"]["runtime_outcome_counts"] == {"TERMINAL_UNRESOLVED": 1}
+    assert overlay["source_content_preserved"] is True
+    assert overlay["attempt_count"] == 0
+
+
+def test_minimal_canonical_stores_an_accepted_prediction_once(tmp_path, v3_pipeline_inputs):
+    _select_provider(v3_pipeline_inputs)
+    full = _build_canonical(v3_pipeline_inputs, tmp_path)
+    minimal = _build_canonical(v3_pipeline_inputs, tmp_path, compact_fallback_content=True)
+
+    assert "fallback_content" not in minimal["records"][1]["stage10_resolution"]
+    assert minimal["fallback_overlays"]["region_fallbacks"] == full["fallback_overlays"]["region_fallbacks"]
+    full_markdown, _ = build_rendered_document(full)
+    markdown, manifest = build_rendered_document(minimal)
+    assert markdown == full_markdown
+    assert "实际识别结果" in markdown
+    assert audit(v3_pipeline_inputs["native_flow"], v3_pipeline_inputs["quality_gate"],
+                 minimal, manifest, markdown=markdown)["validation"]["pass"] is True
+
+
+def test_inline_crop_cannot_replace_a_cross_page_paragraph(tmp_path, v3_pipeline_inputs):
+    _add_second_page(v3_pipeline_inputs)
+    wrapper = _select_provider(v3_pipeline_inputs, "单页局部补充")
+    task = v3_pipeline_inputs["capability_plan"]["tasks"][0]
+    bbox = dict(task["source_bbox"])
+    for item in (task, wrapper):
+        item.update(task_type="INLINE_CONTEXT_FALLBACK", capability_route="INLINE_CONTEXT_PARSE", source_id="context-1")
+    paragraph = v3_pipeline_inputs["native_flow"]["records"][0]
+    paragraph.update(bbox=bbox, source_pages=[1, 2], source_fragment_geometry=[
+        {"page_number": 1, "bbox": bbox},
+        {"page_number": 2, "bbox": bbox},
+    ])
+    document = _build_canonical(v3_pipeline_inputs, tmp_path)
+    overlay = document["fallback_overlays"]["inline_contexts"][0]
+    assert paragraph["record_id"] not in overlay["fully_contained_native_record_ids"]
+    assert paragraph["record_id"] in overlay["partially_overlapping_native_record_ids"]
+    markdown, manifest = build_rendered_document(document)
+    assert "V3 原生正文" in markdown
+    assert "单页局部补充" in markdown
+    assert manifest["record_dispositions"][paragraph["record_id"]]["disposition"] == "RENDERED_NATIVE_PARAGRAPH"
+
+
+@pytest.mark.parametrize(("decision", "route"), [
+    ("OCR_REQUIRED", "PAGE_DOCUMENT_OCR"),
+    ("LAYOUT_FALLBACK_REQUIRED", "PAGE_DOCUMENT_LAYOUT_PARSE"),
+])
+@pytest.mark.parametrize("has_cross_page_record", [False, True])
+def test_whole_page_fallback_renders_without_a_page_local_native_record(
+    tmp_path, v3_pipeline_inputs, decision, route, has_cross_page_record,
+):
+    _add_second_page(v3_pipeline_inputs)
+    wrapper = _select_provider(v3_pipeline_inputs, "第二页 OCR 正文")
+    task = v3_pipeline_inputs["capability_plan"]["tasks"][0]
+    for item in (task, wrapper):
+        item.update(task_type="PAGE_FALLBACK", page_number=2, capability_route=route, source_id="page-2")
+    gate = v3_pipeline_inputs["quality_gate"]
+    gate["pages"][1]["decision"] = decision
+    gate["pages"][0]["non_text_assessment"]["regions"][0]["action"] = "PRESERVE_NATIVE_VISUAL"
+    paragraph = v3_pipeline_inputs["native_flow"]["records"][0]
+    if has_cross_page_record:
+        paragraph["source_pages"] = [1, 2]
+
+    document = _build_canonical(v3_pipeline_inputs, tmp_path)
+    assert document["records"][0]["stage10_resolution"]["mode"] == "NATIVE"
+    markdown, manifest = build_rendered_document(document)
+    assert "V3 原生正文" in markdown
+    assert markdown.count("第二页 OCR 正文") == 1
+    assert manifest["validation"]["pass"] is True
+    assert audit(v3_pipeline_inputs["native_flow"], gate, document, manifest, markdown=markdown)["validation"]["pass"] is True
+
+
+def _set_inline_context(inputs, text, *, page=1, bbox=None, hints=None):
+    task = inputs["capability_plan"]["tasks"][0]
+    wrapper = _select_provider(inputs, text)
+    for item in (task, wrapper):
+        item.update(task_type="INLINE_CONTEXT_FALLBACK", capability_route="INLINE_CONTEXT_PARSE",
+                    source_id="inline-1", page_number=page)
+    if bbox is not None:
+        task["source_bbox"] = bbox
+    task["route_hints"] = hints or {}
+    region = inputs["quality_gate"]["pages"][0]["non_text_assessment"]["regions"][0]
+    region["action"] = "PRESERVE_NATIVE_VISUAL"
+    return task, wrapper
+
+
+@pytest.mark.parametrize("has_separate_fragment", [False, True])
+def test_inline_crop_preserves_native_text_outside_crop(tmp_path, v3_pipeline_inputs, has_separate_fragment):
+    inputs = v3_pipeline_inputs
+    bbox = {"x0": 10, "top": 10, "x1": 90, "bottom": 90}
+    paragraph = inputs["native_flow"]["records"][0]
+    paragraph.update(bbox=bbox, text="正文开头，裁剪框外的句尾。")
+    crop = {**bbox, "x1": 87}
+    if has_separate_fragment:
+        paragraph["source_fragment_geometry"] = [
+            {"page_number": 1, "bbox": crop},
+            {"page_number": 1, "bbox": {**bbox, "x0": 87}},
+        ]
+    _set_inline_context(inputs, "局部识别结果", bbox=crop)
+    document = _build_canonical(inputs, tmp_path)
+    overlay = document["fallback_overlays"]["inline_contexts"][0]
+    record_id = paragraph["record_id"]
+    assert record_id in overlay["partially_overlapping_native_record_ids"]
+    assert record_id not in overlay["fully_contained_native_record_ids"]
+
+    # 旧版规范文档可能把这一裁剪框错标为完全覆盖。
+    for use_old_output in (False, True):
+        replay = deepcopy(document)
+        if use_old_output:
+            old = replay["fallback_overlays"]["inline_contexts"][0]
+            old["partially_overlapping_native_record_ids"].remove(record_id)
+            old["fully_contained_native_record_ids"].append(record_id)
+        markdown, manifest = build_rendered_document(replay)
+        assert "裁剪框外的句尾" in markdown
+        assert markdown.count("局部识别结果") == 1
+        assert manifest["validation"]["pass"] is True
+
+
+@pytest.mark.parametrize("second_is_partial", [False, True])
+def test_inline_results_sharing_a_native_anchor_are_all_rendered(
+    tmp_path, v3_pipeline_inputs, second_is_partial,
+):
+    inputs = v3_pipeline_inputs
+    first, selected = _set_inline_context(inputs, "第一项识别结果")
+    bbox = dict(first["source_bbox"])
+    inputs["native_flow"]["records"][0]["bbox"] = bbox
+    inputs["native_flow"]["records"][1]["bbox"] = {"x0": 10, "top": 105, "x1": 90, "bottom": 120}
+    second, second_selected = deepcopy(first), deepcopy(selected)
+    for item in (second, second_selected):
+        item.update(task_id="second-inline", source_id="inline-2")
+    second_selected["selected_canonical"]["text"].update(content="第二项识别结果", raw_content="第二项识别结果")
+    if second_is_partial:
+        second["source_bbox"] = {**bbox, "x1": 70}
+    inputs["capability_plan"]["tasks"].append(second)
+    inputs["selected_predictions"].append(second_selected)
+    index = inputs["selected_index"]
+    index["task_count"] = 2
+    index["items"].append({"task_id": "second-inline"})
+
+    document = _build_canonical(inputs, tmp_path)
+    markdown, manifest = build_rendered_document(document)
+    assert markdown.count("第一项识别结果") == markdown.count("第二项识别结果") == 1
+    if second_is_partial:
+        assert "V3 原生正文" in markdown
+    assert manifest["validation"]["pass"] is True
+    rendered_tasks = manifest["rendered_inline_task_ids"]
+    assert rendered_tasks == ["second-inline", first["task_id"]]
+    assert audit(inputs["native_flow"], inputs["quality_gate"],
+                 document, manifest, markdown=markdown)["validation"]["pass"] is True
+    incomplete = {**manifest, "rendered_inline_task_ids": rendered_tasks[:1]}
+    result = audit(inputs["native_flow"], inputs["quality_gate"], document, incomplete, markdown=markdown)
+    assert result["validation"]["pass"] is False
+    assert "内联识别任务与实际写入 Markdown 的任务不一致" in result["validation"]["errors"]
+
+
+@pytest.mark.parametrize("same_section", [True, False])
+def test_page_fallback_without_an_anchor_follows_physical_page_order(
+    tmp_path, v3_pipeline_inputs, same_section,
+):
+    inputs = v3_pipeline_inputs
+    _add_second_page(inputs)
+    native, gate, plan = inputs["native_flow"], inputs["quality_gate"], inputs["capability_plan"]
+    native["page_count"] = gate["page_count"] = plan["page_count"] = 3
+    native["page_index"].append({"page_number": 3, "status": "NATIVE"})
+    native["records"].append({"source_page": 3, "record_id": "paragraph-3", "record_type": "paragraph", "text": "第三页原文"})
+    native["record_count"] += 1
+    section = native["sections"][0]
+    if same_section:
+        section["page_numbers"].append(3)
+        section["record_ids"].append("paragraph-3")
+    else:
+        section["page_numbers"] = [1]
+        native["sections"].append({"section_id": "section-3", "section_title": "第三页章节",
+                                   "page_numbers": [3], "record_ids": ["paragraph-3"]})
+    gate["pages"].append({"page_number": 3, "decision": "NATIVE_PASS", "route": "NATIVE"})
+    gate["pages"][1]["decision"] = "OCR_REQUIRED"
+    gate["pages"][0]["non_text_assessment"]["regions"][0]["action"] = "PRESERVE_NATIVE_VISUAL"
+    for item in (plan["tasks"][0], _select_provider(inputs, "第二页识别结果")):
+        item.update(task_type="PAGE_FALLBACK", page_number=2, capability_route="PAGE_DOCUMENT_OCR", source_id="page-2")
+
+    document = _build_canonical(inputs, tmp_path)
+    markdown, manifest = build_rendered_document(document)
+    assert markdown.index("V3 原生正文") < markdown.index("第二页识别结果") < markdown.index("第三页原文")
+    if not same_section:
+        assert markdown.index("第二页识别结果") < markdown.index("# 第三页章节")
+    assert manifest["validation"]["pass"] is True
+
+
+@pytest.mark.parametrize("reference", ["member", "covered"])
+def test_inline_region_reference_cannot_hide_another_pages_image(tmp_path, v3_pipeline_inputs, reference):
+    inputs = v3_pipeline_inputs
+    _add_second_page(inputs)
+    hints = {"member_region_ids": ["region-1"]} if reference == "member" else {}
+    task, _ = _set_inline_context(inputs, "第二页局部识别", page=2, hints=hints)
+    if reference == "covered":
+        region = inputs["quality_gate"]["pages"][0]["non_text_assessment"]["regions"][0]
+        region["covered_by_inline_context"] = {"cluster_id": task["source_id"]}
+
+    with pytest.raises(ValueError, match="内联.*同一页"):
+        _build_canonical(inputs, tmp_path)
+
+
+@pytest.mark.parametrize("legacy_manifest", [False, True])
+def test_audit_checks_delivered_markdown_without_document_units(
+    tmp_path, monkeypatch, v3_pipeline_inputs, legacy_manifest,
+):
+    inputs = v3_pipeline_inputs
+    document = _build_canonical(inputs, tmp_path)
+    markdown, manifest = build_rendered_document(document)
+    if legacy_manifest:
+        manifest.pop("markdown_sha256", None)
+    else:
+        def unexpected_render(_):
+            pytest.fail("新渲染清单不需要重渲染正文")
+
+        monkeypatch.setattr("pdffast.audit.structure_boundary.build_rendered_document", unexpected_render)
+
+    def check(body):
+        return audit(inputs["native_flow"], inputs["quality_gate"], document, manifest, markdown=body)["validation"]
+
+    assert document["document_units"] == []
+    assert check(markdown)["pass"] is True
+    for altered in (markdown.replace("V3 原生正文", ""), "不同文档的非空正文\n", "", None):
+        assert check(altered)["pass"] is False
+
+
+def test_audit_checks_anchored_region_result_is_on_its_source_page(tmp_path, v3_pipeline_inputs):
+    inputs = v3_pipeline_inputs
+    _add_second_page(inputs)
+    _select_provider(inputs, "第一页区域 OCR")
+    native, gate = inputs["native_flow"], inputs["quality_gate"]
+    bbox = native["records"][1]["bbox"]
+    native["records"].append({"record_id": "image-2", "record_type": "image_ref",
+                              "source_page": 2, "source_block_id": "block-image-2", "bbox": bbox})
+    native["record_count"] += 1
+    native["sections"][0]["record_ids"].append("image-2")
+    gate["pages"][1]["non_text_assessment"] = {"regions": [
+        {"region_id": "region-2", "region_type": "image", "action": "PRESERVE_NATIVE_VISUAL",
+         "source_refs": ["stage4:block:block-image-2"], "bbox": bbox},
+    ]}
+    document = _build_canonical(inputs, tmp_path, compact_fallback_content=True)
+    first, second = document["records"][1:]
+    first["stage10_resolution"], second["stage10_resolution"] = second["stage10_resolution"], first["stage10_resolution"]
+    markdown, manifest = build_rendered_document(document)
+    assert "第2页｜区域=region-1" in markdown
+    assert audit(native, gate, document, manifest, markdown=markdown)["validation"]["pass"] is False
+
+
+def test_audit_checks_whole_page_tasks_are_on_their_source_pages(tmp_path, v3_pipeline_inputs):
+    inputs = v3_pipeline_inputs
+    _add_second_page(inputs)
+    native, gate, plan = inputs["native_flow"], inputs["quality_gate"], inputs["capability_plan"]
+    native["records"].append({"record_id": "page-2", "record_type": "paragraph", "source_page": 2, "text": "第二页原文"})
+    native["record_count"] += 1
+    native["sections"][0]["record_ids"].append("page-2")
+    gate["pages"][0]["non_text_assessment"]["regions"][0]["action"] = "PRESERVE_NATIVE_VISUAL"
+    for page in gate["pages"]:
+        page["decision"] = "OCR_REQUIRED"
+    task, wrapper = plan["tasks"][0], _select_provider(inputs, "第一页 OCR")
+    for item in (task, wrapper):
+        item.update(task_type="PAGE_FALLBACK", capability_route="PAGE_DOCUMENT_OCR", source_id="page-1")
+    second, second_wrapper = deepcopy(task), deepcopy(wrapper)
+    for item in (second, second_wrapper):
+        item.update(task_id="ocr-page-2", page_number=2, source_id="page-2")
+    second_wrapper["selected_canonical"]["text"].update(content="第二页 OCR", raw_content="第二页 OCR")
+    plan["tasks"].append(second)
+    inputs["selected_predictions"].append(second_wrapper)
+    inputs["selected_index"]["items"].append({"task_id": second["task_id"]})
+    inputs["selected_index"]["task_count"] = 2
+    document = _build_canonical(inputs, tmp_path)
+    correct, correct_manifest = build_rendered_document(document)
+    assert audit(native, gate, document, correct_manifest, markdown=correct)["validation"]["pass"] is True
+    incomplete = deepcopy(correct_manifest)
+    incomplete["record_dispositions"]["page-2"].pop("rendered_fallback_task_id")
+    assert audit(native, gate, document, incomplete, markdown=correct)["validation"]["pass"] is False
+
+    for record in document["records"]:
+        record["stage10_resolution"]["fallback_task_ids"] = [
+            second["task_id"] if record["source_page"] == 1 else task["task_id"]
+        ]
+    markdown, manifest = build_rendered_document(document)
+    assert "【整页识别开始｜第1页】\n第二页 OCR" in markdown
+    assert audit(native, gate, document, manifest, markdown=markdown)["validation"]["pass"] is False
+
+
+def test_audit_fills_missing_individual_quality_decisions_from_summary(tmp_path, v3_pipeline_inputs):
+    inputs = v3_pipeline_inputs
+    _add_second_page(inputs)
+    inputs["native_flow"]["records"][0]["source_page"] = 2
+    document = _build_canonical(inputs, tmp_path)
+    markdown, manifest = build_rendered_document(document)
+    gate = inputs["quality_gate"]
+    gate["pages"][1].pop("decision")
+    gate["summary"] = {"pages_by_decision": {"OCR_REQUIRED": [1, 2]}}
+
+    result = audit(inputs["native_flow"], gate, document, manifest, markdown=markdown)
+    assert result["page_fallback"]["missing_ocr_required_pages"] == [2]
+    assert result["validation"]["pass"] is False
+
+
+
+@pytest.mark.parametrize("legacy_manifest", [False, True])
+def test_audit_rejects_markdown_from_another_canonical(tmp_path, v3_pipeline_inputs, legacy_manifest):
+    inputs = v3_pipeline_inputs
+    _select_provider(inputs, "第一次识别的正文")
+    original = _build_canonical(inputs, tmp_path)
+    markdown, manifest = build_rendered_document(original)
+    if legacy_manifest:
+        manifest.pop("canonical_sha256", None)
+    _select_provider(inputs, "第二次识别的正文")
+    current = _build_canonical(inputs, tmp_path)
+
+    def validate(document):
+        return audit(inputs["native_flow"], inputs["quality_gate"], document, manifest, markdown=markdown)
+
+    assert validate(original)["validation"]["pass"]
+    assert not validate(current)["validation"]["pass"]
+
+
+@pytest.mark.parametrize(("paragraph", "preserved"), [("四、试验方案", True), ("三、试验方案", False)])
+def test_heading_comparison_respects_chapter_number(tmp_path, v3_pipeline_inputs, paragraph, preserved):
+    inputs = v3_pipeline_inputs
+    inputs["native_flow"]["sections"][0]["section_title"] = "第三章 试验方案"
+    inputs["native_flow"]["records"][0]["text"] = paragraph
+    document = _build_canonical(inputs, tmp_path)
+
+    markdown, manifest = build_rendered_document(document)
+    assert (paragraph in markdown) is preserved
+    assert audit(inputs["native_flow"], inputs["quality_gate"], document, manifest, markdown=markdown)["validation"]["pass"]
+
+
+@pytest.mark.parametrize("across_sections", [False, True])
+def test_duplicate_section_record_reference(tmp_path, v3_pipeline_inputs, across_sections):
+    inputs = v3_pipeline_inputs
+    document = _build_canonical(inputs, tmp_path)
+
+    def repeat_reference(sections):
+        if across_sections:
+            sections.append({**sections[0], "section_id": "second", "record_ids": ["native-paragraph-1"]})
+        else:
+            sections[0]["record_ids"].append("native-paragraph-1")
+
+    repeat_reference(inputs["native_flow"]["sections"])
+    with pytest.raises(ValueError, match="重复引用.*native-paragraph-1"):
+        _build_canonical(inputs, tmp_path)
+
+    repeat_reference(document["sections"])
+    markdown, manifest = build_rendered_document(document)
+    assert markdown.count("V3 原生正文") == 1
+    assert not manifest["validation"]["pass"]
+    assert not audit(inputs["native_flow"], inputs["quality_gate"], document, manifest, markdown=markdown)["validation"]["pass"]
+
+
+@pytest.mark.parametrize("invalid_coordinate", [float("nan"), float("inf"), float("-inf")])
+def test_invalid_spatial_coordinates_fall_back_to_plain_ocr(tmp_path, v3_pipeline_inputs, invalid_coordinate):
+    inputs = v3_pipeline_inputs
+    prediction = _select_provider(inputs, "插件识别正文")["selected_canonical"]
+    prediction["spatial_text"] = {"availability": "AVAILABLE", "items": [
+        {
+            "text": f"坐标无效的标签{i}",
+            "relative_bbox": {"x0": 0.1, "x1": 0.2, "top": invalid_coordinate, "bottom": invalid_coordinate},
+        }
+        for i in range(24)
+    ]}
+    document = _build_canonical(inputs, tmp_path)
+    def reject_non_finite(token):
+        pytest.fail(f"规范文档包含非有限值：{token}")
+
+    document = json.loads(json.dumps(document), parse_constant=reject_non_finite)
+    markdown, manifest = build_rendered_document(document)
+
+    assert "插件识别正文" in markdown
+    assert "坐标无效的标签" not in markdown
+    assert audit(inputs["native_flow"], inputs["quality_gate"], document, manifest, markdown=markdown)["validation"]["pass"]
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_complex_region_ocr_explanation_is_not_usable_content(tmp_path, v3_pipeline_inputs, detached):
+    inputs = v3_pipeline_inputs
+    prediction = _select_provider(inputs, " ".join(chr(65 + i) for i in range(24)))["selected_canonical"]
+    prediction["spatial_text"] = {"availability": "AVAILABLE", "items": [
+        {
+            "text": chr(65 + i), "confidence": 0.99,
+            "relative_bbox": {"x0": 0.1, "x1": 0.2, "top": i * 0.04, "bottom": i * 0.04 + 0.01},
+        }
+        for i in range(24)
+    ]}
+    native = inputs["native_flow"]
+    native["records"].pop(0)
+    native["record_count"] = 1
+    native["sections"][0].update(section_title=None, record_ids=["native-image-1"])
+    document = _build_canonical(inputs, tmp_path)
+    if detached:
+        document["records"][0]["stage10_resolution"] = {"mode": "PRESERVED_VISUAL"}
+        document["fallback_overlays"]["region_fallbacks"][0]["source_native_record_id"] = None
+        document["summary"]["detached_region_fallback_count"] = 1
+
+    markdown, manifest = build_rendered_document(document)
+
+    assert "LLM正文不展开具体片段" in markdown
+    assert manifest["validation"]["pass"]
+    assert manifest["summary"]["has_usable_content"] is False
+    if not detached:
+        assert audit(native, inputs["quality_gate"], document, manifest, markdown=markdown)["validation"]["pass"]

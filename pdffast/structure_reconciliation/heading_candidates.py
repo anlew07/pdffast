@@ -1,7 +1,7 @@
-"""Read selected whole-page predictions as unaccepted heading evidence.
+"""读取选定的整页预测，提取待接纳的标题证据。
 
-This module deliberately has no section writer or pipeline integration. A
-candidate is only evidence for a later reconciliation decision.
+模块仅提取证据。候选留待后续结构协调判定，
+本处不写章节产物或接入解析流水线。
 """
 
 from __future__ import annotations
@@ -77,8 +77,9 @@ def extract_recovered_heading_candidates(
     selected_predictions: Iterable[Mapping[str, Any]],
     *,
     prediction_references: Mapping[str, str] | None = None,
+    include_diagnostics: bool = True,
 ) -> RecoveredHeadingReport:
-    """Inspect selected predictions without changing Native or Canonical data."""
+    """检查已选预测，并保持原生解析和规范文档数据原样。"""
     ownership = {
         int(page["page_number"]): page.get("section_id")
         for page in native_flow.get("page_index", [])
@@ -97,10 +98,11 @@ def extract_recovered_heading_candidates(
             prediction = {}
 
         def reject(reason: str, text: str | None = None, kind: str | None = None) -> None:
-            diagnostics.append(RecoveredHeadingDiagnostic(
-                page, task_id, str(provider) if provider else None,
-                text, kind, "REJECTED", reason,
-            ))
+            if include_diagnostics:
+                diagnostics.append(RecoveredHeadingDiagnostic(
+                    page, task_id, str(provider) if provider else None,
+                    text, kind, "REJECTED", reason,
+                ))
 
         if task_type != "PAGE_FALLBACK":
             reject("not_whole_page_fallback")
@@ -222,9 +224,13 @@ def diagnose_recovered_heading_candidates(
     native_flow_path: Path,
     selected_index_path: Path,
     selected_predictions_dir: Path,
+    *,
+    native_flow: Mapping[str, Any] | None = None,
+    include_diagnostics: bool = True,
 ) -> RecoveredHeadingReport:
-    """Read existing artifacts for a development review; never write output."""
-    native_flow = json.loads(Path(native_flow_path).read_text(encoding="utf-8"))
+    """通过只读方式检查现有产物，供开发审阅。"""
+    if native_flow is None:
+        native_flow = json.loads(Path(native_flow_path).read_text(encoding="utf-8"))
     index = json.loads(Path(selected_index_path).read_text(encoding="utf-8"))
     selected_dir = Path(selected_predictions_dir)
     wrappers = []
@@ -233,4 +239,4 @@ def diagnose_recovered_heading_candidates(
         wrapper = json.loads(path.read_text(encoding="utf-8"))
         wrapper["prediction_reference"] = str(path)
         wrappers.append(wrapper)
-    return extract_recovered_heading_candidates(native_flow, wrappers)
+    return extract_recovered_heading_candidates(native_flow, wrappers, include_diagnostics=include_diagnostics)

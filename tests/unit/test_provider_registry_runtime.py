@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +23,17 @@ PRODUCTION_KINDS = {
     "marker_worker",
     "docling_worker",
 }
+
+
+def _provider(name, config):
+    return SimpleNamespace(
+        name=name,
+        config=config,
+        preflight=lambda: None,
+        initialize=lambda: None,
+        execute=lambda task: None,
+        close=lambda: None,
+    )
 
 
 def _config(name: str, kind: str, *, runtime: bool, benchmark: bool) -> dict:
@@ -90,7 +102,7 @@ def test_builtin_production_providers_resolve_without_optional_imports() -> None
         Path("configs/providers.json").read_text(encoding="utf-8")
     )["providers"]
     factories = {
-        kind: (lambda name, config: (name, config["kind"]))
+        kind: _provider
         for kind in PRODUCTION_KINDS
     }
     registry = ProviderRegistry(factories=factories, base_dir=Path.cwd())
@@ -105,10 +117,9 @@ def test_builtin_production_providers_resolve_without_optional_imports() -> None
         if config["kind"] in PRODUCTION_KINDS
     }
 
-    assert {
-        registry.create(name, config)
-        for name, config in routing_configs.items()
-    } == {(name, config["kind"]) for name, config in routing_configs.items()}
+    for name, config in routing_configs.items():
+        provider = registry.create(name, config)
+        assert (provider.name, provider.config["kind"]) == (name, config["kind"])
 
 
 def test_registry_resolves_worker_python_relative_to_explicit_base_dir(
@@ -117,7 +128,7 @@ def test_registry_resolves_worker_python_relative_to_explicit_base_dir(
     from pdffast.providers.registry import ProviderRegistry
 
     registry = ProviderRegistry(
-        factories={"docling_worker": lambda name, config: config},
+        factories={"docling_worker": _provider},
         base_dir=tmp_path,
     )
     config = _config(
@@ -127,7 +138,7 @@ def test_registry_resolves_worker_python_relative_to_explicit_base_dir(
 
     resolved = registry.create("docling_local", config)
 
-    assert resolved["python_executable"] == str(
+    assert resolved.config["python_executable"] == str(
         tmp_path / ".venv-docling/bin/python"
     )
 
@@ -283,14 +294,13 @@ def test_registry_wraps_non_object_artifact_manifest_as_configuration_error(
 def test_benchmark_disabled_production_provider_still_resolves() -> None:
     from pdffast.providers.registry import ProviderRegistry
 
-    registry = ProviderRegistry(
-        factories={"mineru_worker": lambda name, config: name}
-    )
+    registry = ProviderRegistry(factories={"mineru_worker": _provider})
 
-    assert registry.create(
+    provider = registry.create(
         "mineru_local",
         _config("mineru_local", "mineru_worker", runtime=True, benchmark=False),
-    ) == "mineru_local"
+    )
+    assert provider.name == "mineru_local"
 
 
 def test_runtime_disabled_provider_cannot_resolve() -> None:
@@ -390,3 +400,38 @@ def test_closure_validation_rejects_nonproduction_adapter_kind() -> None:
                 )
             },
         )
+
+
+def test_registry_resolves_configured_alias_of_builtin_kind():
+    from pdffast.providers.registry import ProviderRegistry, validate_runtime_provider_closure
+
+    config = _config("mobile_alias", "paddleocr_text", runtime=True, benchmark=False)
+    registry = ProviderRegistry(factories={"paddleocr_text": _provider})
+    configs = {"mobile_alias": config}
+
+    assert validate_runtime_provider_closure(
+        _policy("mobile_alias"), configs, registry=registry
+    ) == {"mobile_alias"}
+    assert registry.create("mobile_alias", config).name == "mobile_alias"
+
+
+def test_layout_capability_uses_registered_normalizer_binding():
+    from pdffast.fallback.router import output_contract_for_route
+    from pdffast.providers.runtime.registry import (
+        ProviderClosureError, ProviderRegistry, validate_runtime_provider_closure,
+    )
+
+    name = "custom_layout"
+    route = "PAGE_DOCUMENT_LAYOUT_PARSE"
+    policy = _policy(name)
+    policy["tasks"][0].update(capability_route=route, output_contract=output_contract_for_route(route))
+    config = {name: {"kind": "rapidocr", "runtime_enabled": True}}
+    with pytest.raises(ProviderClosureError, match="cannot emit"):
+        validate_runtime_provider_closure(policy, config, registry=ProviderRegistry())
+
+    custom = ProviderRegistry(plugins={name: {
+        "kind": "rapidocr",
+        "factory": "example.adapter:Provider",
+        "normalizer": "example.layout:normalize",
+    }})
+    assert validate_runtime_provider_closure(policy, config, registry=custom) == {name}

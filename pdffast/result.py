@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from .pipeline.context import PipelineContext
 
 
 @dataclass(frozen=True)
-class ParseResult:
+class ParseResult(Mapping[str, Any]):
     """对业务调用方稳定的解析结果，同时兼容旧 mapping 访问。"""
 
     canonical: dict[str, Any]
@@ -58,6 +59,7 @@ class ParseResult:
             "markdown": self.markdown,
             "structure_audit": self.audit,
             "production_manifest": self.production_manifest,
+            "parser_provenance": self.parser_provenance,
             "execution_contract": self.execution_contract,
             **self.artifacts,
         }
@@ -72,5 +74,8 @@ class ParseResult:
     def __iter__(self) -> Iterator[str]:
         return iter((
             "canonical", "markdown", "structure_audit", "production_manifest",
-            "execution_contract", *self.artifacts,
+            "parser_provenance", "execution_contract", *self.artifacts,
         ))
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)

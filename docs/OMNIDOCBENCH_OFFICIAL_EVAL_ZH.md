@@ -9,8 +9,7 @@
 ## 1. 导出与 60 页 Manifest 严格一致的官方标注
 
 ~~~bash
-cd /Users/admin/Workspace/pdffast-provider-benchmark
-git pull --ff-only
+# 在 PDFFast 仓库根目录执行
 uv run --frozen pytest -q tests/unit/test_provider_benchmark_omnidocbench_official.py
 
 uv run --frozen python -m tools.provider_benchmark.omnidocbench_official prepare-gt \
@@ -19,7 +18,7 @@ uv run --frozen python -m tools.provider_benchmark.omnidocbench_official prepare
   --out outputs/provider_benchmark/omnidocbench_zh60_v1/official_eval
 ~~~
 
-输出 official_gt_subset.json（原样保留所有标注字段）、mapping.jsonl（page_id 与官方图片文件名对应关系）、export_summary.json。工具验证原始完整标注的 SHA256 与 selection.json 一致，并拒绝错配或重复图片。
+输出 `official_gt_subset.json`、`mapping.jsonl` 和 `export_summary.json`。请将映射和摘要放在同一目录，后续导出会用摘要中的指纹核对评测数据集。旧摘要如缺少指纹，请重新运行 `prepare-gt` 并指定新目录。
 
 ## 2. 六模型推理完成后，导出官方 Markdown 预测
 
@@ -32,7 +31,7 @@ uv run --frozen python -m tools.provider_benchmark.omnidocbench_official export-
   --out outputs/provider_benchmark/omnidocbench_zh60_v1/official_predictions
 ~~~
 
-生成 official_predictions/<Provider>/<原图片stem>.md，并输出每个 Provider 成功、失败、缺失页面数。失败页面不生成 Markdown，官方评测器将其视为空预测。重复导出请使用新的输出目录，防止旧预测污染评测。
+每个 Provider 会为所有选中页面生成 Markdown。失败和缺失页写为空文件，摘要会分别统计对应状态。每次导出使用新的输出目录。
 
 ## 3. 正式质量评分
 

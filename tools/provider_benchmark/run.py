@@ -12,17 +12,24 @@ import hashlib
 import json
 import platform
 import re
+import shutil
 import sys
 import time
 from collections import Counter
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
 from pdffast.providers.base import ProviderTask
-from pdffast.providers.registry import ProviderRegistry
-from pdffast.providers.runtime_normalization import normalize_runtime_result
+from pdffast.providers.normalizers.runtime import normalize_runtime_result
+from pdffast.providers.runtime.registry import ProviderRegistry
+
+from .dataset import (
+    CANONICAL_CHANNELS, asset_path, create_output_dir, expected_fingerprint, file_sha256,
+    read_jsonl as read_jsonl_objects, snapshot_assets,
+)
 
 
 PDF_WORKER_KINDS = frozenset({"mineru_worker", "marker_worker", "docling_worker"})
@@ -34,14 +41,7 @@ OK_STATUSES = frozenset({"SUCCESS", "SUCCESS_WITH_WARNINGS"})
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for no, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        item = json.loads(line)
-        if not isinstance(item, dict):
-            raise ValueError(f"{path}:{no}: JSONL row must be an object")
-        rows.append(item)
+    rows = read_jsonl_objects(Path(path))
     if not rows:
         raise ValueError(f"{path}: no benchmark rows")
     ids = [row.get("page_id") for row in rows]
@@ -52,29 +52,41 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def choose_input(row: dict[str, Any], config: dict[str, Any], base_dir: Path) -> Path | None:
+def _input_asset(config: dict[str, Any]) -> str:
     kind = str(config.get("kind") or "")
     input_type = config.get("benchmark_input") or ("pdf" if kind in PDF_WORKER_KINDS else "image")
     if input_type not in {"pdf", "image"}:
         raise ValueError(f"invalid benchmark_input={input_type!r}")
-    value = row.get(input_type)
-    if not isinstance(value, str) or not value:
-        return None
-    path = Path(value).expanduser()
-    return (base_dir / path).resolve() if not path.is_absolute() else path
+    return input_type
 
 
-def _sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def choose_input(row: dict[str, Any], config: dict[str, Any], base_dir: Path) -> Path | None:
+    return asset_path(base_dir, row.get(_input_asset(config)))
 
 
 def _safe_id(page_id: str) -> str:
     clean = re.sub(r"[^A-Za-z0-9_.-]", "_", page_id)[:64]
     return clean + "_" + hashlib.sha256(page_id.encode()).hexdigest()[:10]
+
+
+def _canonical_summary(canonical: dict[str, Any]) -> dict[str, Any]:
+    summary = {
+        key: {"availability": channel.get("availability")}
+        for key in CANONICAL_CHANNELS
+        if isinstance(channel := canonical.get(key), dict)
+    }
+    if canonical.get("warnings"):
+        summary["warnings"] = canonical["warnings"]
+    return summary
+
+
+def _run_status(results: list[dict[str, Any]], *, dry_run: bool) -> str:
+    if dry_run:
+        return "DRY_RUN"
+    successful = sum(record["status"] in OK_STATUSES for record in results)
+    if successful == 0:
+        return "FAILED"
+    return "SUCCESS" if successful == len(results) else "PARTIAL"
 
 
 def run_benchmark(
@@ -86,8 +98,9 @@ def run_benchmark(
     output_dir: Path,
     input_base: Path,
     allow_unapproved: bool = False,
-    normalizer: Callable[..., dict[str, Any]] = normalize_runtime_result,
+    normalizer: Callable[..., dict[str, Any]] | None = None,
     dry_run: bool = False,
+    keep_artifacts: bool = False,
 ) -> list[dict[str, Any]]:
     """Run sequentially, keeping failures and skipped inputs in the result set."""
     if not names or len(names) != len(set(names)):
@@ -102,15 +115,16 @@ def run_benchmark(
                 f"{name} benchmark_enabled=false; use a reviewed benchmark config "
                 "or explicitly pass --allow-unapproved"
             )
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    # 只为当前评测复制启用状态，正式配置保持原值。
+    active_configs = {name: dict(provider_configs[name], runtime_enabled=True) for name in names}
+    input_assets = {} if dry_run else snapshot_assets(rows, Path(input_base))
+    output_dir = Path(output_dir).resolve()
+    create_output_dir(output_dir)
     results: list[dict[str, Any]] = []
     plan: list[dict[str, Any]] = []
     for name in names:
-        cfg = dict(provider_configs[name])
-        # Isolation: Registry.create checks runtime_enabled, but benchmark must
-        # not change the production setting or its config file.
-        cfg["runtime_enabled"] = True
+        cfg = active_configs[name]
+        input_kind = _input_asset(cfg)
         eligible: list[tuple[dict[str, Any], Path]] = []
         for row in rows:
             route = row.get("capability_route", "PAGE_DOCUMENT_OCR")
@@ -136,6 +150,7 @@ def run_benchmark(
         error: str | None = None
         preflight_seconds: float | None = None
         init_seconds: float | None = None
+        temporary_output = None
         try:
             began = time.perf_counter()
             instance = registry.create(name, cfg)
@@ -160,9 +175,20 @@ def run_benchmark(
                     })
                 continue
             assert instance is not None
+            if normalizer is None:
+                normalizer = partial(
+                    normalize_runtime_result,
+                    normalizer_resolver=partial(registry.normalizer_for, provider_configs=active_configs),
+                )
+            if keep_artifacts:
+                safe_name = name if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) else _safe_id(name)
+                provider_output = output_dir / "raw" / safe_name
+            else:
+                temporary_output = TemporaryDirectory(prefix="pdffast-benchmark-")
+                provider_output = Path(temporary_output.name)
             for row, path in eligible:
                 page_id = str(row["page_id"])
-                slot = output_dir / "raw" / name / _safe_id(page_id)
+                slot = provider_output / _safe_id(page_id)
                 slot.mkdir(parents=True, exist_ok=True)
                 task_id = "benchmark_" + _safe_id(page_id)
                 route = str(row.get("capability_route", "PAGE_DOCUMENT_OCR"))
@@ -176,12 +202,11 @@ def run_benchmark(
                     raise ValueError(f"{page_id}: metadata must be an object")
                 metadata = {
                     **extra_metadata,
-                    # Harness-owned fields cannot be overridden by dataset rows.
+                    # 数据集只提供额外参数，任务标识和输出路径由评测器分配。
                     "task_id": task_id, "task_type": task_type,
                     "page_number": row.get("page_number", 1),
                     "source_id": page_id, "capability_route": route,
                     "input_image": str(path), "route_hints": {},
-                    # Always isolate temporary Worker files for this attempt.
                     "raw_output_dir": str(slot),
                 }
                 task = ProviderTask(
@@ -191,14 +216,16 @@ def run_benchmark(
                 started = time.perf_counter()
                 record = {
                     "page_id": page_id, "provider": name, "status": "FAILED",
-                    "text": None, "input_sha256": _sha256(path),
-                    "input_path": str(path), "input_type": path.suffix.lower(),
+                    "text": None, "input_sha256": input_assets.get(page_id, {}).get(input_kind),
+                    "input_path": str(path), "input_type": path.suffix.lower(), "input_asset": input_kind,
                     "preflight_seconds": preflight_seconds,
                     "init_seconds": init_seconds,
                 }
                 try:
                     raw = instance.execute(task)
                     record["elapsed_seconds"] = round(time.perf_counter() - started, 6)
+                    if file_sha256(path) != record["input_sha256"]:
+                        raise ValueError(f"asset fingerprint mismatch: {page_id}/{input_kind}")
                     record["provider_elapsed_seconds"] = raw.elapsed_seconds
                     record["raw_status"] = raw.status
                     canonical = normalizer(
@@ -206,10 +233,14 @@ def run_benchmark(
                         result_path=slot / "raw.json",
                         manifest_path=slot / "manifest.json",
                     )
-                    (slot / "canonical.json").write_text(
-                        json.dumps(canonical, ensure_ascii=False, indent=2, default=str) + "\n",
-                        encoding="utf-8",
-                    )
+                    record["canonical_summary"] = _canonical_summary(canonical)
+                    if keep_artifacts:
+                        canonical_path = slot / "canonical.json"
+                        canonical_path.write_text(
+                            json.dumps(canonical, ensure_ascii=False, indent=2, default=str) + "\n",
+                            encoding="utf-8",
+                        )
+                        record["canonical_path"] = str(canonical_path)
                     txt = canonical.get("text")
                     record["text"] = txt.get("content") if isinstance(txt, dict) else None
                     canonical_status = str(canonical.get("status") or "")
@@ -222,24 +253,27 @@ def run_benchmark(
                         record["reason"] = (
                             f"raw_status={raw.status!r} canonical_status={canonical_status!r}"
                         )
-                    record["canonical_path"] = str(slot / "canonical.json")
                 except Exception as exc:
                     record["elapsed_seconds"] = round(time.perf_counter() - started, 6)
                     record["status"] = "FAILED"
                     record["reason"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    if not keep_artifacts:
+                        shutil.rmtree(slot)
                 results.append(record)
         finally:
             if instance is not None:
                 try:
                     instance.close()
                 except Exception as exc:
-                    # Include teardown failure in a separate manifest, do not
-                    # silently turn a real prediction into an incorrect success.
+                    # 关闭失败单独计入本轮状态，保留已完成的预测。
                     results.append({
                         "page_id": "__teardown__", "provider": name,
                         "status": "CLOSE_FAILED", "text": None,
                         "reason": f"{type(exc).__name__}: {exc}",
                     })
+            if temporary_output is not None:
+                temporary_output.cleanup()
     (output_dir / "plan.json").write_text(
         json.dumps({"rows": plan, "dry_run": dry_run}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -255,10 +289,11 @@ def run_benchmark(
                 "providers": names,
                 "task_count": len(rows),
                 "status_counts": dict(Counter(x["status"] for x in results)),
+                "status": _run_status(results, dry_run=dry_run),
                 "allow_unapproved": allow_unapproved,
-                "dataset_fingerprint_sha256": hashlib.sha256(
-                    json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
-                ).hexdigest(),
+                "keep_artifacts": keep_artifacts,
+                "dataset_fingerprint_sha256": expected_fingerprint(rows),
+                "input_assets": input_assets,
                 "provider_config_fingerprint_sha256": hashlib.sha256(
                     json.dumps({name: provider_configs[name] for name in names},
                                ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
@@ -286,29 +321,29 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--allow-unapproved", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--keep-artifacts", action="store_true", help="保留逐页原始文件及完整规范化结果")
     args = parser.parse_args()
     project_root = args.project_root.resolve()
     config_path = args.provider_config or project_root / "configs/providers.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
     registry = ProviderRegistry(base_dir=project_root, plugins=config.get("plugins"))
-    normalizer = partial(
-        normalize_runtime_result, plugin_normalizer_paths=registry.plugin_normalizers
-    )
     results = run_benchmark(
         rows=read_jsonl(args.manifest),
         names=args.providers,
         provider_configs=config["providers"],
         registry=registry, output_dir=args.out, input_base=args.manifest.parent,
-        normalizer=normalizer,
         allow_unapproved=args.allow_unapproved,
         dry_run=args.dry_run,
+        keep_artifacts=args.keep_artifacts,
     )
+    status = _run_status(results, dry_run=args.dry_run)
     print(json.dumps({
         "dry_run": args.dry_run, "output_dir": str(args.out),
+        "status": status,
         "record_count": len(results),
         "status_counts": dict(Counter(x["status"] for x in results)),
     }, ensure_ascii=False, indent=2))
-    return 0
+    return int(status == "FAILED")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import html
 import json
 import math
@@ -14,25 +13,17 @@ import os
 import statistics
 from collections import Counter
 from itertools import combinations
-
-from tools.provider_benchmark.comparison_metrics import compare_texts, directional_gram_recall
-from tools.provider_benchmark.evaluate import _distance, _plain
 from pathlib import Path
 from urllib.parse import quote
 
-CHANNELS = ("tables", "formulas", "reading_blocks", "spatial_text", "relations")
+from tools.provider_benchmark.comparison_metrics import compare_texts, directional_gram_recall
+from tools.provider_benchmark.evaluate import _distance, _plain
+from .dataset import (
+    ASSET_TYPES, CANONICAL_CHANNELS, asset_path, expected_fingerprint, read_jsonl, read_run_manifest,
+    snapshot_assets, verify_assets,
+)
+
 SUCCESS = {"SUCCESS", "SUCCESS_WITH_WARNINGS"}
-
-
-def read_jsonl(path: Path) -> list[dict]:
-    result = []
-    for line_num, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if line.strip():
-            item = json.loads(line)
-            if not isinstance(item, dict):
-                raise ValueError(f"{path}:{line_num}: expected object")
-            result.append(item)
-    return result
 
 
 def percentile95(values: list[float]) -> float | None:
@@ -69,13 +60,6 @@ def file_url(path: Path | None, output_dir: Path) -> str:
         return ""
     relative = os.path.relpath(path.resolve(), output_dir.resolve()).replace(os.sep, "/")
     return quote(relative, safe="/._-")
-
-
-def asset_path(manifest: Path, asset: object) -> Path | None:
-    if not isinstance(asset, str) or not asset:
-        return None
-    path = Path(asset).expanduser()
-    return path if path.is_absolute() else (manifest.parent / path).resolve()
 
 
 def canonical_info(raw: object, cwd: Path) -> tuple[dict, str, Path | None]:
@@ -172,7 +156,7 @@ select{font-size:15px;padding:9px;max-width:500px;width:100%}.bad{color:#ad2525}
                      "<div class='grid'>")
         for provider_index, provider in enumerate(providers):
             x = cells[(pid, provider)]
-            availability = " · ".join(f"{k}: {x[k]}" for k in CHANNELS)
+            availability = " · ".join(f"{k}: {x[k]}" for k in CANONICAL_CHANNELS)
             link = f' · <a href="{h(x["canonical_url"])}">Canonical</a>' if x["canonical_url"] else ""
             css_class = "good" if x["status"] in SUCCESS else "bad"
             parts.append(f"<article class='provider' data-provider-index='{provider_index}' data-seconds='{h(x['seconds'])}'><h3>{h(provider)}</h3>"
@@ -333,9 +317,8 @@ def build_report(*, manifest: Path, prediction_files: list[Path], out: Path, cwd
     ids = [p.get("page_id") for p in pages]
     if not ids or any(not isinstance(i, str) or not i for i in ids) or len(ids) != len(set(ids)):
         raise ValueError("empty, invalid or duplicate page_id in manifest")
-    fp = hashlib.sha256(
-        json.dumps(pages, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
-    ).hexdigest()
+    fp = expected_fingerprint(pages)
+    actual_assets = snapshot_assets(pages, manifest.parent)
     excluded = set(exclude or [])
     truth_rows = read_jsonl(Path(truth).resolve()) if truth else []
     truth_by_id = {x.get("page_id"): x for x in truth_rows}
@@ -350,14 +333,18 @@ def build_report(*, manifest: Path, prediction_files: list[Path], out: Path, cwd
     for source in prediction_files:
         source = Path(source).resolve()
         run_manifest = source.parent / "run_manifest.json"
-        meta = json.loads(run_manifest.read_text(encoding="utf-8")) if run_manifest.is_file() else {}
-        if meta.get("dataset_fingerprint_sha256") and meta["dataset_fingerprint_sha256"] != fp:
-            raise ValueError(f"dataset fingerprint mismatch: {source}")
+        meta = read_run_manifest(source, fp)
+        verify_assets(meta.get("input_assets", {}), actual_assets, source)
+        warning = None
+        if not run_manifest.is_file():
+            warning = "RUN_MANIFEST_MISSING"
+        elif "input_assets" not in meta:
+            warning = "DATASET_ASSETS_UNVERIFIED"
         runs.append({
             "source": str(source), "runtime": meta.get("runtime"),
             "dataset_sha256": meta.get("dataset_fingerprint_sha256"),
             "config_sha256": meta.get("provider_config_fingerprint_sha256"),
-            "warning": None if run_manifest.is_file() else "RUN_MANIFEST_MISSING",
+            "warning": warning,
         })
         for r in read_jsonl(source):
             pid = r.get("page_id")
@@ -370,6 +357,11 @@ def build_report(*, manifest: Path, prediction_files: list[Path], out: Path, cwd
                 raise ValueError(f"invalid provider in {source}")
             if provider in excluded:
                 continue
+            if digest := r.get("input_sha256"):
+                kind = r.get("input_asset")
+                if kind not in ASSET_TYPES:
+                    kind = "pdf" if r.get("input_type") == ".pdf" else "image"
+                verify_assets({pid: {kind: digest}}, actual_assets, source)
             key = (pid, provider)
             if key in records:
                 raise ValueError(f"duplicate prediction: {key}")
@@ -385,11 +377,15 @@ def build_report(*, manifest: Path, prediction_files: list[Path], out: Path, cwd
     matrix = []
     for page in pages:
         pid = page["page_id"]
-        page["_image"] = asset_path(manifest, page.get("image"))
+        page["_image"] = asset_path(manifest.parent, page.get("image"))
         matrix_row = {k: page.get(k) for k in ("page_id", "document_id", "page_number", "selection_reason")}
         for provider in providers:
             record = records.get((pid, provider), {})
-            canonical, canonical_error, canonical_path = canonical_info(record.get("canonical_path"), cwd)
+            summary = record.get("canonical_summary")
+            if isinstance(summary, dict) and not record.get("canonical_path"):
+                canonical, canonical_error, canonical_path = summary, "", None
+            else:
+                canonical, canonical_error, canonical_path = canonical_info(record.get("canonical_path"), cwd)
             status = str(record.get("status") or "MISSING")
             full_text = record.get("text") if isinstance(record.get("text"), str) else ""
             elapsed = valid_elapsed(record.get("elapsed_seconds"))
@@ -408,8 +404,7 @@ def build_report(*, manifest: Path, prediction_files: list[Path], out: Path, cwd
             flags.extend(str(w) for w in warnings)
             if record.get("reason"):
                 flags.append(str(record["reason"]))
-            # Scoring against manual GT is only allowed for approved/reviewed
-            # rows. There is no automatic "truth" from other Providers.
+            # 只用已审核的人工标注计算质量分数。
             gt = truth_by_id.get(pid, {})
             approved = gt.get("label_status") in {"reviewed", "approved"}
             gt_text = gt.get("text_gt")
@@ -447,7 +442,7 @@ def build_report(*, manifest: Path, prediction_files: list[Path], out: Path, cwd
                 "canonical_path": str(canonical_path) if canonical_path else "",
                 "canonical_url": file_url(canonical_path, out),
             }
-            for channel in CHANNELS:
+            for channel in CANONICAL_CHANNELS:
                 value = canonical.get(channel)
                 item[channel] = value.get("availability", "UNKNOWN") if isinstance(value, dict) else "UNKNOWN"
             cells[(pid, provider)] = item
@@ -491,8 +486,7 @@ def build_report(*, manifest: Path, prediction_files: list[Path], out: Path, cwd
                 if sum(i["field_count"] for i in items) else None
             ),
         })
-    # Every provider pair is compared on each page (not only to a chosen
-    # "reference" provider), so readers can select any two fairly.
+    # 对每页计算所有 Provider 组合的差异，供读者切换对照。
     pair_rows: list[dict] = []
     pair_summary: list[dict] = []
     for provider_a, provider_b in combinations(providers, 2):
@@ -545,7 +539,7 @@ def build_report(*, manifest: Path, prediction_files: list[Path], out: Path, cwd
     write_csv(out / "page_matrix.csv", matrix_columns, matrix)
     write_csv(out / "page_provider_details.csv", [
         "page_id", "provider", "status", "seconds", "chars", "nonspace_chars",
-        "flags", *CHANNELS, "text_preview", "canonical_path",
+        "flags", *CANONICAL_CHANNELS, "text_preview", "canonical_path",
         "gt_label_status", "cer_pct", "field_literal_recall_pct", "gt_fragment_recall_pct",
     ], detail)
     write_csv(out / "pairwise_pages.csv", [
@@ -616,6 +610,8 @@ def build_report(*, manifest: Path, prediction_files: list[Path], out: Path, cwd
                "- 文本长度和结构通道仅用于诊断；不等于 OCR 正确率、表格正确率。",
                "- 模型加载不计入执行耗时；不同 Provider 的执行模式可能不同。",
                "- 本报告含私有 OCR 全文，仅在本机保存，禁止上传 GitHub。", ""])
+    if any(run["warning"] for run in runs):
+        md.append("- 部分旧运行缺少完整输入指纹，报告只核对其中已有的记录。")
     (out / "overview.md").write_text("\n".join(md), encoding="utf-8")
     meta = {
         "page_count": len(ids), "provider_count": len(providers),

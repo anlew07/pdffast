@@ -1,7 +1,7 @@
-"""Discover document sections from headings observed in the native PDF scan.
+"""根据 PDF 原生扫描中观测到的标题识别文档章节。
 
-The numbered heading recognition and coherent sequence selection are retained from
-the former generic section alignment path. No declared section inventory is used.
+沿用通用章节对齐流程的编号标题识别和连续序列选择逻辑。
+章节由观测证据确定，无需预先声明章节清单。
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ def _observed_heading(page: dict[str, Any]) -> str | None:
 
 
 def _observed_visual_heading(page: dict[str, Any]) -> str | None:
-    """Accept an unnumbered page title only with strong native layout evidence."""
+    """仅当原生版面提供充分证据时接纳无编号的页标题。"""
     lines = [line.strip() for line in str(page.get("native_text") or "").splitlines() if line.strip()]
     if len(lines) < 2:
         return None
@@ -89,7 +89,7 @@ def _observed_visual_heading(page: dict[str, Any]) -> str | None:
 
 
 def _coherent_sequence(observed: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep the longest page and ordinal increasing chain (old generic heuristic)."""
+    """保留页码和序号均递增的最长序列，沿用通用启发式算法。"""
     if len(observed) <= 1:
         return observed
     lengths = [1] * len(observed)
@@ -194,7 +194,7 @@ def _heading_candidates(*, page_count: int, snapshot_pages: dict[int, dict[str, 
 
 
 def diagnose_section_candidates(*, page_count: int, snapshot_pages: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return development diagnostics without changing the section artifact schema."""
+    """返回开发诊断信息，并保留章节产物的数据结构。"""
     _, diagnostics = _heading_candidates(page_count=page_count, snapshot_pages=snapshot_pages)
     return diagnostics
 
@@ -353,7 +353,7 @@ def _resolve_page_ownership(*, observed: list[dict[str, Any]], page_count: int, 
 
 
 def diagnose_page_ownership(*, page_count: int, snapshot_pages: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
-    """Explain each page decision without adding diagnostics to production artifacts."""
+    """说明每页的判断依据，将诊断数据独立于生产产物返回。"""
     observed, _ = _heading_candidates(page_count=page_count, snapshot_pages=snapshot_pages)
     _, _, diagnostics = _resolve_page_ownership(observed=observed, page_count=page_count, snapshot_pages=snapshot_pages)
     return diagnostics

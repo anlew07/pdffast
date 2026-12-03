@@ -1,4 +1,4 @@
-"""Run v3 with an explicit, finite Uvicorn graceful shutdown window."""
+"""运行 v3 服务，并明确设置 Uvicorn 优雅关停的有限时长。"""
 from __future__ import annotations
 
 import math

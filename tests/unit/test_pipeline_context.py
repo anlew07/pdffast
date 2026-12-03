@@ -136,7 +136,7 @@ def test_parse_service_uses_one_expanded_output_root_for_reservation_and_context
         )
         monkeypatch.setattr(
             parse_service_module, "preflight_snapshot",
-            lambda _snapshot, _config: {"status": "PASS"},
+            lambda _snapshot, _config, **kwargs: {"status": "PASS"},
         )
 
     result = ParseService(config).parse(pdf, run_id="tilde-output-root")
@@ -147,5 +147,6 @@ def test_parse_service_uses_one_expanded_output_root_for_reservation_and_context
     assert context.output_root == expected_root
     assert context.run_dir == expected_root / "tilde-output-root"
     assert context.run_dir.is_dir()
+    assert not context.artifacts.result.manifest_json.exists()
     if not locked:
-        assert context.artifacts.result.manifest_json.is_file()
+        assert context.artifacts.result.audit_json.is_file()

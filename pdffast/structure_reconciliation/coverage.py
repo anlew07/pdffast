@@ -1,4 +1,4 @@
-"""Resolve confirmed page intersection spans without assigning content ownership."""
+"""确定已确认的页面相交范围。"""
 
 from __future__ import annotations
 
@@ -53,11 +53,11 @@ def resolve_document_coverages(
     *,
     page_count: int,
 ) -> tuple[DocumentCoverageResult, ...]:
-    """Expand admitted anchor seeds across continuity edges only.
+    """以已接纳的锚点为起点，只沿确认连续的相邻页面扩展。
 
-    A range is a span of confirmed page intersections, never exclusive page
-    or record ownership. The returned units are new frozen values; inputs stay
-    unchanged. An unknown or conflicting edge stops that direction immediately.
+    范围只记录已确认的页面交集。
+    返回新的冻结文档单元，不修改输入。
+    遇到未知或冲突的相邻页关系时，立即停止该方向的扩展。
     """
     if page_count < 1:
         raise ValueError("page_count must be positive")

@@ -4,7 +4,7 @@ import json
 import unicodedata
 from pathlib import Path
 from statistics import mean, median
-from typing import Any
+from typing import Any, Callable
 
 import pdfplumber
 
@@ -1408,7 +1408,7 @@ def classify_primary_type(
 
 
 # =============================================================================
-# Single-Pass Page Snapshot
+# 单次扫描生成页面快照
 # =============================================================================
 
 PAGE_SCAN_VERSION = "0.1.0"
@@ -1679,7 +1679,7 @@ def capture_page_evidence(
 
     这里是整个 pdffast 的基础扫描层。
 
-    Stage 2 / Stage 3 / Stage 4 不应该重新打开 PDF。
+    后续原生文本提取、章节识别和页面结构构建复用这次扫描，不重新打开 PDF。
     """
     page_width = float(
         page.width
@@ -2110,7 +2110,7 @@ def profile_page_evidence(
                 2,
             ),
 
-        # Stage 2 直接复用，不再重新打开 PDF。
+        # 后续页面概况处理直接复用，无需重新打开 PDF。
         "native_text":
             text,
 
@@ -2187,6 +2187,7 @@ def scan_and_profile_pdf(
     table_mode: str,
     snapshot_pages: dict[int, dict[str, Any]] | None = None,
     snapshot_meta: dict[str, Any] | None = None,
+    check_budget: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
     """
     单次打开 PDF、单次 page loop：
@@ -2289,6 +2290,7 @@ def scan_and_profile_pdf(
         )
 
         for page in pdf.pages:
+            check_budget()
             evidence = (
                 capture_page_evidence(
                     page=
@@ -2598,8 +2600,9 @@ def run_profiler(
     table_mode: str = "auto",
     snapshot_pages: dict[int, dict[str, Any]] | None = None,
     snapshot_meta: dict[str, Any] | None = None,
+    check_budget: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
-    """Create the production Page Profile and Raw Evidence Snapshot artifacts."""
+    """生成生产环境使用的页面概况和原始证据快照。"""
 
     pdf_path = Path(pdf_path)
     profile_output = Path(profile_output)
@@ -2618,6 +2621,7 @@ def run_profiler(
         table_mode=table_mode,
         snapshot_pages=snapshot_pages,
         snapshot_meta=snapshot_meta,
+        check_budget=check_budget,
     )
     profile_output.parent.mkdir(parents=True, exist_ok=True)
     profile_output.write_text(

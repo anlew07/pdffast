@@ -916,7 +916,7 @@ def test_post_reap_group_scan_rejects_recycled_pgid(
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS ONNX Runtime shutdown policy")
-def test_mineru_disables_ort_telemetry_before_either_child_starts() -> None:
+def test_mineru_disables_ort_telemetry_before_either_child_starts(tmp_path: Path) -> None:
     import base64
     import hashlib
 
@@ -931,7 +931,8 @@ def test_mineru_disables_ort_telemetry_before_either_child_starts() -> None:
         "_pdffast_mineru_tools_config_sha256": hashlib.sha256(tools_config).hexdigest(),
     })
     provider.dependency_probe_code = "import os; print(os.environ['ORT_DISABLE_TELEMETRY'])"
-    provider.worker_code = """
+    program = tmp_path / "telemetry_worker.py"
+    program.write_text("""
 import json
 import os
 import sys
@@ -939,7 +940,8 @@ import sys
 print(json.dumps({"status": "READY", "telemetry_disabled": os.environ["ORT_DISABLE_TELEMETRY"]}))
 if json.loads(sys.stdin.readline())["op"] == "close":
     print(json.dumps({"status": "BYE"}))
-"""
+""", encoding="utf-8")
+    provider.worker_program = program
     worker = provider._get_worker()
     try:
         assert worker.preflight() == (True, "1")

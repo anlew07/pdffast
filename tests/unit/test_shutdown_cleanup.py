@@ -43,8 +43,12 @@ def test_initialization_failure_still_closes_owned_provider(tmp_path):
     class Broken(FakeProvider):
         def initialize(self):raise RuntimeError('init failed')
     p=Broken('rapidocr_ch_light',{})
-    with pytest.raises(RuntimeError,match='init failed'):execute(tmp_path,{p.name:p})
-    assert p.closed==1
+    manifest = execute(tmp_path, {p.name: p})
+    assert p.closed == 1
+    assert manifest["summary"]["pipeline_failure_count"] == 1
+    selection = json.loads((tmp_path / "selected_predictions" / f"{p.name}.json").read_text())
+    assert selection["attempts"][0]["escalation_triggers"] == ["PROVIDER_STARTUP_FAILED"]
+    assert "init failed" in selection["attempts"][0]["canonical"]["exception"]
 
 
 def test_close_failure_does_not_skip_remaining_provider(tmp_path):
@@ -65,7 +69,10 @@ def test_cleanup_errors_preserve_original_initialization_error(tmp_path):
         def initialize(self):raise ValueError('original init failure')
         def close(self):raise RuntimeError('cleanup also failed')
     p=Broken('rapidocr_ch_light',{})
-    with pytest.raises(ValueError,match='original init failure'):execute(tmp_path,{p.name:p})
+    with pytest.raises(ValueError, match='original init failure') as failure:
+        execute(tmp_path, {p.name: p})
+    assert isinstance(failure.value.__cause__, RuntimeError)
+    assert "cleanup also failed" in str(failure.value.__cause__)
 
 
 def test_cancellation_is_scoped_and_not_a_success():

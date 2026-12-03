@@ -1,7 +1,7 @@
-"""Read-only view of Native sections alongside accepted recovered anchors.
+"""并列展示原生章节与已接纳的恢复锚点，仅供只读预览。
 
-An anchor marks one page only. It does not own that page or any later page,
-and this module does not write Canonical or Stage artifacts.
+锚点仅标记标题所在的页面。
+模块只读查看规范文档与各环节产物。
 """
 
 from __future__ import annotations
@@ -30,12 +30,12 @@ class RecoveredStructureAnchor:
 
 @dataclass(frozen=True)
 class RecoveredDocumentAnchor(RecoveredStructureAnchor):
-    """A possible subdocument boundary, never an implied section."""
+    """可能出现的子文档边界。"""
 
 
 @dataclass(frozen=True)
 class RecoveredSectionAnchor(RecoveredStructureAnchor):
-    """A possible section heading without page ownership or range."""
+    """可能出现的章节标题，仅记录标题所在的页面。"""
 
 
 @dataclass(frozen=True)
@@ -76,7 +76,7 @@ def preview_reconciled_structure(
     native_structure: Mapping[str, Any],
     proposals: Iterable[RecoveredSectionProposal],
 ) -> ReconciledStructurePreview:
-    """Preserve Native structure and preview only unopposed accepted anchors."""
+    """保留原生结构，只预览没有冲突的已接纳锚点。"""
     native_sections = tuple(deepcopy(item) for item in native_structure.get("sections", []))
     native_pages = tuple(deepcopy(item) for item in native_structure.get("pages", []))
     unresolved_regions = tuple(deepcopy(item) for item in native_structure.get("unresolved_regions", []))
@@ -146,8 +146,8 @@ def preview_reconciled_structure(
         ))
         competing_ids.update(ids)
 
-    # Proposal identity must not be reused for two anchors, even if their text
-    # and page differ. Titles themselves are deliberately not deduplicated.
+    # 即使文本和页面不同，两个锚点仍须使用不同的候选 ID。
+    # 标题文本本身允许重复。
     repeated_ids = {proposal_id for proposal_id, count in Counter(
         item.proposal_id for item in eligible
     ).items() if count > 1}
