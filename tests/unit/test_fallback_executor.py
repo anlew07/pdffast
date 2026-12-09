@@ -732,3 +732,30 @@ def test_source_photo_needs_healthy_full_chain_and_positive_image_block(tmp_path
     else:
         assert wrapper["terminal_fallback_applied"] is True
         assert wrapper["selected_canonical"] is None
+
+
+@pytest.mark.parametrize("signal", [
+    {"action": "USE_VERIFIED_MACHINE_CODE_DECODE", "decoded_values": ["0123456789"]},
+    {"action": "SUPPRESS_UNVERIFIED_MACHINE_CODE_OCR", "provider_probe_status": "DETECTED_UNDECODED"},
+    {"action": "SUPPRESS_UNVERIFIED_MACHINE_CODE_OCR", "provider_probe_status": "BARCODE_LIKE"},
+    {"action": "SUPPRESS_AMBIGUOUS_LONG_NUMERIC_OCR", "long_numeric_candidates": ["12345678", "87654321"]},
+    {"action": "NONE", "decoded_values": ["0123456789"]},
+    {"action": "NONE", "provider_probe": {"status": "DETECTED_UNDECODED"}},
+])
+@pytest.mark.parametrize("signaled_attempt", ["first", "last"])
+def test_machine_code_evidence_vetoes_source_photo_in_any_attempt(signal, signaled_attempt):
+    from pdffast.fallback.predictions import can_select_source_image
+
+    task = _task("photo", ["rapidocr_ch_light", "mineru_local"], terminal=True)
+    task["source_hints"] = {"source_photo_candidate": True}
+    task["output_contract"]["scope"] = "region"
+    first = _canonical("photo", "rapidocr_ch_light", "")
+    last = _canonical("photo", "mineru_local", "")
+    last["reading_blocks"] = {"availability": "AVAILABLE", "items": [
+        {"kind": "image", "image_id": "image_001", "text": "", "path": "images/crop.jpg"},
+    ]}
+    previous = [{"accepted": False, "escalation_triggers": ["EMPTY_TEXT_WHEN_REQUIRED"], "canonical": first}]
+    first["diagnostics"] = {"machine_code": {"action": "NONE", "provider_probe": {}, "decoded_values": []}}
+    assert can_select_source_image(task, previous, last)
+    (first if signaled_attempt == "first" else last)["diagnostics"] = {"machine_code": signal}
+    assert not can_select_source_image(task, previous, last)

@@ -10,30 +10,44 @@ def confirmed_image(request, v3_pipeline_inputs, tmp_path):
     """从 Stage 10.1 的消费边界验证渲染，同时保留原始 Stage 6/8 证据。"""
     inputs = v3_pipeline_inputs
     native, quality = inputs["native_flow"], inputs["quality_gate"]
+    region = quality["pages"][0]["non_text_assessment"]["regions"][0]
+    hints = {"source_photo_candidate": True}
+    region["raster_probe"] = {"probe_hints": hints}
     if request.param:
         native["records"].pop()
         native["sections"][0]["record_ids"].pop()
         native["record_count"] = 1
-        quality["pages"][0]["non_text_assessment"]["regions"][0]["source_refs"] = ["stage1:image:0"]
+        region["source_refs"] = ["stage1:image:0"]
+    task = inputs["capability_plan"]["tasks"][0]
+    task.update(source_hints=hints, input_image="input/crop.png", output_contract={"scope": "region"})
+    primary, last = "rapidocr_ch_light", "mineru_local"
+    task_id = task["task_id"]
+    earlier = {
+        "task_id": task_id, "provider": {"name": primary}, "status": "SUCCESS",
+        "text": {"availability": "AVAILABLE", "content": ""},
+    }
+    selected = {
+        "task_id": task_id, "provider": {"name": last}, "status": "SUCCESS",
+        "text": {"availability": "AVAILABLE", "content": "", "raw_content": "![](images/crop.jpg)"},
+        "reading_blocks": {"availability": "AVAILABLE", "items": [
+            {"kind": "image", "text": "", "image_id": "img1", "path": "images/crop.jpg"},
+        ]},
+    }
+    inputs["selected_predictions"][0].update(
+        terminal_fallback_applied=False, terminal_fallback_action=None, runtime_outcome="ACCEPTED",
+        selection_kind="SOURCE_IMAGE", selected_provider=last, selected_canonical=selected,
+        provider_chain=[primary, last], attempts=[
+            {"provider": primary, "accepted": False, "canonical": earlier,
+             "escalation_triggers": ["EMPTY_TEXT_WHEN_REQUIRED"]},
+            {"provider": last, "accepted": True, "escalation_triggers": []},
+        ],
+    )
     doc = build_document(
         tmp_path / "native", tmp_path / "quality", tmp_path / "plan", tmp_path / "index",
         tmp_path / "predictions", native_flow_data=native, quality_data=quality,
         plan_data=inputs["capability_plan"], selected_index_data=inputs["selected_index"],
         selected_predictions=inputs["selected_predictions"],
     )
-    overlay = doc["fallback_overlays"]["region_fallbacks"][0]
-    policy = "PRESERVE_CONFIRMED_IMAGE"
-    overlay.update(
-        render_policy=policy, terminal_fallback_applied=False, terminal_fallback_action=None,
-        selected_provider="mineru_local", runtime_outcome="ACCEPTED",
-        fallback_content={"text": {"availability": "AVAILABLE", "content": "images/crop.jpg"}},
-    )
-    if not request.param:
-        doc["records"][1]["stage10_resolution"].update(
-            mode="REGION_IMAGE_CONFIRMED", render_policy=policy, selected_provider="mineru_local",
-            runtime_outcome="ACCEPTED", fallback_content=overlay["fallback_content"],
-        )
-    doc["summary"].update(terminal_preserve_count=0, region_confirmed_image_count=1)
     return native, quality, doc, request.param
 
 
@@ -83,4 +97,23 @@ def test_structure_audit_rejects_wrong_confirmed_image_disposition_and_count(con
     assert audit(native, quality, doc, manifest, markdown=markdown)["status"] == "FAIL"
     entry["disposition"] = previous
     manifest["summary"]["region_confirmed_image_rendered_count"] = 0
+    assert audit(native, quality, doc, manifest, markdown=markdown)["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("change", ["image_link_only", "caption", "no_photo_hint", "malformed_blocks"])
+def test_standalone_audit_rechecks_saved_source_and_image_blocks(confirmed_image, change):
+    native, quality, doc, detached = confirmed_image
+    overlay = doc["fallback_overlays"]["region_fallbacks"][0]
+    content = overlay["fallback_content"]
+    if change == "no_photo_hint":
+        quality["pages"][0]["non_text_assessment"]["regions"][0].pop("raster_probe")
+    elif change == "image_link_only":
+        content["reading_blocks"]["items"] = []
+    elif change == "caption":
+        content["text"]["content"] = "Image caption"
+    else:
+        content["reading_blocks"] = ["invalid"]
+    if not detached:
+        doc["records"][1]["stage10_resolution"]["fallback_content"] = content
+    markdown, manifest = build_rendered_document(doc)
     assert audit(native, quality, doc, manifest, markdown=markdown)["status"] == "FAIL"

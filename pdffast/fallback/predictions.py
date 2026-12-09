@@ -45,11 +45,29 @@ def resolve_attempt_canonicals(prediction: dict[str, Any]) -> list[dict[str, Any
     return canonicals
 
 
+def _has_machine_code_signal(canonical: dict) -> bool:
+    diagnostics = canonical.get("diagnostics") or {}
+    probe = diagnostics.get("machine_code")
+    if probe is None or probe == {}:
+        return False
+    if not isinstance(probe, dict) or probe.get("action") != "NONE":
+        return True
+    # Even a neutral action may carry an actual decode, probe, or numeric candidate.
+    # Keep this evidence when a partial diagnostic has not assigned its action.
+    return probe.get("reason") not in (None, "NO_MACHINE_CODE_SAFETY_SIGNAL") or any(
+        probe.get(field) for field in (
+            "kind", "provider_probe_status", "decoded_values", "long_numeric_candidates",
+            "long_numeric_candidate_count", "nonempty_spatial_item_count", "provider_probe",
+        )
+    )
+
+
 def _healthy_empty_text(canonical: dict[str, Any]) -> bool:
     text = canonical.get("text") or {}
     return (
         canonical.get("status") in ("SUCCESS", "SUCCESS_WITH_WARNINGS")
         and not canonical.get("exception")
+        and not _has_machine_code_signal(canonical)
         and all(warning == "EMPTY_TEXT" for warning in canonical.get("warnings") or [])
         and text.get("availability") == "AVAILABLE"
         and isinstance(text.get("content"), str) and not text["content"].strip()

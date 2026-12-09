@@ -218,11 +218,13 @@ def build_rendered_document(doc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         task_id = str(overlay["task_id"])
         if task_id in rendered_inline_task_ids:
             return
-        if inline_dispositions[task_id].get("duplicate_native_record_id"):
+        remaining = inline_plan["strip_text_by_task"].get(task_id)
+        if remaining == "":
             regions = ", ".join(overlay["member_region_ids"])
             text = f"【保留图示｜第{overlay['page_number']}页｜区域={regions}】"
         else:
-            text = render_inline_replacement(overlay) if replacement else render_inline_partial_supplement(overlay)
+            render = render_inline_replacement if replacement else render_inline_partial_supplement
+            text = render(overlay, remaining)
         if text:
             append_block(chunks, text)
             rendered_inline_task_ids.add(task_id)

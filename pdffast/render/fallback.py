@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any
 
 from pdffast.canonical.records import finite_bbox, record_bbox_on_page, record_is_contained_on_page, record_pages
@@ -36,10 +36,9 @@ INLINE_REPLACEMENT_NOTE = "INLINE_CONTEXT_REPLACEMENT"
 INLINE_PARTIAL_NOTE = "INLINE_CONTEXT_PARTIAL_SUPPLEMENT"
 
 
-def _duplicate_strip_caption(overlay: dict[str, Any], records: list[dict[str, Any]]) -> str | None:
+def _strip_native_caption_lines(overlay: dict[str, Any], records: list[dict[str, Any]]) -> tuple[str, list[str]] | None:
     content = overlay.get("fallback_content") or {}
-    raw = " ".join(raw_or_content(content).split())
-    if not raw or any((content.get(k) or {}).get("items") for k in ("tables", "formulas", "relations")):
+    if any((content.get(k) or {}).get("items") for k in ("tables", "formulas", "relations")):
         return None
     edges = finite_bbox(overlay.get("source_bbox"))
     if edges is None:
@@ -47,13 +46,24 @@ def _duplicate_strip_caption(overlay: dict[str, Any], records: list[dict[str, An
     # Stage8 将裁图坐标舍入到小数点后四位，原生词仍保留全精度。
     x0, top, x1, bottom = edges
     crop = {"x0": x0 - 0.00005, "top": top - 0.00005, "x1": x1 + 0.00005, "bottom": bottom + 0.00005}
+    # 同一裁图内的印刷标签和 OCR 行须一一对应。部分重叠的同名标签也会使来源不确定。
+    by_text: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
     for record in records:
         if (record.get("record_type") == "paragraph"
-                and not str(record.get("effective_visibility") or "").startswith("suppressed_")
-                and record_is_contained_on_page(record, overlay["page_number"], crop)
-                and raw == " ".join(str(record.get("text") or "").split())):
-            return record["record_id"]
-    return None
+                and not str(record.get("effective_visibility") or "").startswith("suppressed_")):
+            by_text[" ".join(str(record.get("text") or "").split())].append(record)
+    lines = raw_or_content(content).splitlines()
+    labels = [" ".join(line.split()) for line in lines]
+    counts = Counter(labels)
+    retained, matched_ids = [], []
+    for line, label in zip(lines, labels):
+        candidates = by_text.get(label, [])
+        if (label and counts[label] == 1 and len(candidates) == 1
+                and record_is_contained_on_page(candidates[0], overlay["page_number"], crop)):
+            matched_ids.append(candidates[0]["record_id"])
+        else:
+            retained.append(line)
+    return ("\n".join(retained).strip(), matched_ids) if matched_ids else None
 
 
 def build_inline_plan(doc: dict[str, Any], order_index: dict[str, int], records_by_id: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -66,7 +76,7 @@ def build_inline_plan(doc: dict[str, Any], order_index: dict[str, int], records_
 
     overlaps = []
     protected_native_ids: set[str] = set()
-    duplicate_captions: dict[str, str] = {}
+    strip_captions: dict[str, tuple[str, list[str]]] = {}
     partial_record_ids: set[str] = set()
     for ov in inline_overlays:
         if not isinstance(ov, dict):
@@ -98,10 +108,10 @@ def build_inline_plan(doc: dict[str, Any], order_index: dict[str, int], records_
                 rid for rid in full_ids if records_by_id[rid].get("record_type") != "image_ref"
             )
             candidates = sorted(partial_ids | set(full_ids), key=order_index.__getitem__)
-            duplicate = _duplicate_strip_caption(ov, [records_by_id[rid] for rid in candidates])
-            if duplicate is not None:
-                duplicate_captions[tid] = duplicate
-                protected_native_ids.add(duplicate)
+            filtered = _strip_native_caption_lines(ov, [records_by_id[rid] for rid in candidates])
+            if filtered is not None:
+                strip_captions[tid] = filtered
+                protected_native_ids.update(filtered[1])
         overlaps.append((ov, full_ids, partial_ids))
         partial_record_ids.update(partial_ids)
 
@@ -159,19 +169,22 @@ def build_inline_plan(doc: dict[str, Any], order_index: dict[str, int], records_
                 "page_number": ov.get("page_number"),
             }
 
-    for tid, rid in duplicate_captions.items():
-        overlay_dispositions[tid]["duplicate_native_record_id"] = rid
+    for tid, (remaining, caption_ids) in strip_captions.items():
+        overlay_dispositions[tid]["matched_native_caption_ids"] = caption_ids
+        if not remaining and len(caption_ids) == 1:
+            overlay_dispositions[tid]["duplicate_native_record_id"] = caption_ids[0]
     return {
         "replacements_by_anchor": replacements_by_anchor,
         "partial_before": dict(partial_before),
         "partial_after": dict(partial_after),
         "suppress_ids": suppress_ids,
         "overlay_dispositions": overlay_dispositions,
+        "strip_text_by_task": {tid: remaining for tid, (remaining, _) in strip_captions.items()},
     }
 
 
-def render_inline_replacement(overlay: dict[str, Any]) -> str:
-    raw = clean_markdown_text(raw_or_content(overlay.get("fallback_content")))
+def render_inline_replacement(overlay: dict[str, Any], text: str | None = None) -> str:
+    raw = clean_markdown_text(raw_or_content(overlay.get("fallback_content")) if text is None else text)
     if not raw:
         return ""
     tid = str(overlay.get("task_id") or "")
@@ -184,9 +197,9 @@ def render_inline_replacement(overlay: dict[str, Any]) -> str:
     )
 
 
-def render_inline_partial_supplement(overlay: dict[str, Any]) -> str:
+def render_inline_partial_supplement(overlay: dict[str, Any], text: str | None = None) -> str:
     content = overlay.get("fallback_content")
-    raw = clean_markdown_text(raw_or_content(content))
+    raw = clean_markdown_text(raw_or_content(content) if text is None else text)
     if not raw:
         return ""
     tid = str(overlay.get("task_id") or "")

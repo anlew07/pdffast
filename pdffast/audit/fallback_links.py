@@ -7,6 +7,7 @@ from typing import Any
 
 from pdffast.canonical._assembly import map_qg_region_to_native_record
 from pdffast.canonical.records import record_pages
+from pdffast.fallback.predictions import is_image_only_prediction
 from pdffast.render.fallback import (
     MODE_PAGE_FALLBACK,
     MODE_PAGE_LAYOUT_FALLBACK,
@@ -19,8 +20,23 @@ from pdffast.render.fallback import (
 
 def confirmed_image_source_matches(overlay: dict[str, Any], region: dict[str, Any]) -> bool:
     source = overlay.get("quality_gate_region") or {}
+    probe = region.get("raster_probe")
+    hints = probe.get("probe_hints") if isinstance(probe, dict) else None
+    if not isinstance(hints, dict) or hints.get("source_photo_candidate") is not True:
+        return False
+    content = overlay.get("fallback_content")
+    if not isinstance(content, dict) or not isinstance(source, dict):
+        return False
+    provider = content.get("provider")
+    if not isinstance(provider, dict) or provider.get("name") != overlay.get("selected_provider"):
+        return False
+    try:
+        image_only = is_image_only_prediction(content)
+    except (AttributeError, TypeError):
+        # 独立审计读取已保存的 JSON，损坏的识别通道记为未通过。
+        return False
     return (
-        region.get("region_type") == source.get("region_type") == "image"
+        image_only and region.get("region_type") == source.get("region_type") == "image"
         and source.get("region_id") == overlay.get("source_id")
         and source.get("source_refs") == region.get("source_refs")
         and source.get("source_image_index") == region.get("source_image_index")

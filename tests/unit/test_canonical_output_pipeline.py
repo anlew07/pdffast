@@ -736,6 +736,36 @@ def test_joined_image_strips_cannot_replace_printed_caption(tmp_path, v3_pipelin
     assert audit(inputs["native_flow"], inputs["quality_gate"], document, manifest, markdown=markdown)["validation"]["pass"]
 
 
+@pytest.mark.parametrize(("ocr", "copies", "expected_ocr"), [
+    ("NEW 5729\nPrinted caption", 1, "NEW 5729"),
+    ("NEW 5729 Printed caption", 1, "NEW 5729 Printed caption"),
+    ("NEW 5729\nPrinted caption\nPrinted caption", 1, "NEW 5729\nPrinted caption\nPrinted caption"),
+    ("NEW 5729\nPrinted caption", 2, "NEW 5729\nPrinted caption"),
+])
+def test_joined_image_mixed_ocr_deduplicates_only_unambiguous_caption_lines(
+    tmp_path, v3_pipeline_inputs, ocr, copies, expected_ocr,
+):
+    inputs = v3_pipeline_inputs
+    task, _ = _set_inline_context(inputs, ocr, hints={"member_region_ids": ["region-1"]})
+    native = inputs["native_flow"]
+    caption = native["records"][0]
+    caption.update(bbox=dict(task["source_bbox"]), text="Printed caption")
+    if copies == 2:
+        duplicate = {**deepcopy(caption), "record_id": "native-caption-2"}
+        native["records"].append(duplicate)
+        native["record_count"] += 1
+        native["sections"][0]["record_ids"].append(duplicate["record_id"])
+    assessment = inputs["quality_gate"]["pages"][0]["non_text_assessment"]
+    assessment["inline_raster_clusters"] = [{
+        "cluster_id": task["source_id"], "context_mode": "contiguous_pdf_image_strips",
+    }]
+    document = _build_canonical(inputs, tmp_path)
+    markdown, manifest = build_rendered_document(document)
+    assert f"【局部识别替换开始｜第1页】\n{expected_ocr}\n【局部识别替换结束】" in markdown
+    assert markdown.count("Printed caption") == copies + expected_ocr.count("Printed caption")
+    assert audit(native, inputs["quality_gate"], document, manifest, markdown=markdown)["validation"]["pass"]
+
+
 def test_joined_image_text_matching_a_partly_visible_caption_still_renders(tmp_path, v3_pipeline_inputs):
     inputs = v3_pipeline_inputs
     caption = inputs["native_flow"]["records"][0]
