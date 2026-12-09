@@ -711,3 +711,77 @@ def test_complex_region_ocr_explanation_is_not_usable_content(tmp_path, v3_pipel
     assert manifest["summary"]["has_usable_content"] is False
     if not detached:
         assert audit(native, inputs["quality_gate"], document, manifest, markdown=markdown)["validation"]["pass"]
+
+
+@pytest.mark.parametrize("recognized", ["V3 原生正文", "NEW 5729", "V3 原生正"])
+def test_joined_image_strips_cannot_replace_printed_caption(tmp_path, v3_pipeline_inputs, recognized):
+    inputs = v3_pipeline_inputs
+    task, _ = _set_inline_context(inputs, recognized, hints={"member_region_ids": ["region-1"]})
+    paragraph = inputs["native_flow"]["records"][0]
+    paragraph["bbox"] = dict(task["source_bbox"])
+    assessment = inputs["quality_gate"]["pages"][0]["non_text_assessment"]
+    assessment["inline_raster_clusters"] = [{
+        "cluster_id": task["source_id"], "context_mode": "contiguous_pdf_image_strips",
+    }]
+    document = _build_canonical(inputs, tmp_path)
+    markdown, manifest = build_rendered_document(document)
+    assert markdown.count("V3 原生正文") == 1
+    caption_id = paragraph["record_id"]
+    assert manifest["record_dispositions"][caption_id]["disposition"] == "RENDERED_NATIVE_PARAGRAPH"
+    if recognized == "V3 原生正文":
+        assert "region-1" in markdown
+        assert manifest["inline_overlay_dispositions"][task["task_id"]]["duplicate_native_record_id"] == caption_id
+    else:
+        assert recognized in markdown.splitlines()
+    assert audit(inputs["native_flow"], inputs["quality_gate"], document, manifest, markdown=markdown)["validation"]["pass"]
+
+
+def test_joined_image_text_matching_a_partly_visible_caption_still_renders(tmp_path, v3_pipeline_inputs):
+    inputs = v3_pipeline_inputs
+    caption = inputs["native_flow"]["records"][0]
+    task, _ = _set_inline_context(inputs, caption["text"], hints={"member_region_ids": ["region-1"]})
+    bbox = dict(task["source_bbox"])
+    caption["bbox"] = {**bbox, "bottom": bbox["bottom"] + 10}
+    assessment = inputs["quality_gate"]["pages"][0]["non_text_assessment"]
+    assessment["inline_raster_clusters"] = [{
+        "cluster_id": task["source_id"], "context_mode": "contiguous_pdf_image_strips",
+    }]
+    document = _build_canonical(inputs, tmp_path)
+    markdown, manifest = build_rendered_document(document)
+    assert markdown.count(caption["text"]) == 2
+    assert "duplicate_native_record_id" not in manifest["inline_overlay_dispositions"][task["task_id"]]
+
+
+@pytest.mark.parametrize("evidence", ["confirmed", "missing_provider", "missing_source", "missing_source_reference"])
+def test_visual_selection_requires_provider_and_source_evidence(
+    tmp_path, monkeypatch, v3_pipeline_inputs, evidence,
+):
+    from pdffast.fallback import predictions
+
+    inputs = v3_pipeline_inputs
+    wrapper = _select_provider(inputs, "")
+    wrapper["selection_kind"] = "SOURCE_IMAGE"
+    task = inputs["capability_plan"]["tasks"][0]
+
+    def verify(selected, planned_task):
+        assert selected is wrapper and planned_task is task
+        return evidence != "missing_provider"
+
+    monkeypatch.setattr(predictions, "verified_source_image_selection", verify, raising=False)
+    region = inputs["quality_gate"]["pages"][0]["non_text_assessment"]["regions"][0]
+    region["raster_probe"] = {"probe_hints": {"source_photo_candidate": evidence != "missing_source"}}
+    if evidence == "missing_source_reference":
+        region.update(source_refs=[], source_image_index=-1)
+    if evidence != "confirmed":
+        with pytest.raises(ValueError, match="图像"):
+            _build_canonical(inputs, tmp_path)
+        return
+
+    document = _build_canonical(inputs, tmp_path)
+    assert document["records"][1]["stage10_resolution"]["mode"] == "REGION_IMAGE_CONFIRMED"
+    overlay = document["fallback_overlays"]["region_fallbacks"][0]
+    assert overlay["render_policy"] == "PRESERVE_CONFIRMED_IMAGE"
+    assert overlay["source_content_preserved"] is True
+    assert overlay["quality_gate_region"]["source_refs"] == region["source_refs"]
+    assert document["summary"]["region_confirmed_image_count"] == 1
+    assert document["summary"]["region_image_ref_count"] == 1

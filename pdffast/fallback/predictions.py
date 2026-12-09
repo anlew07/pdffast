@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import PurePosixPath
 from typing import Any
 
 
@@ -42,3 +43,83 @@ def resolve_attempt_canonicals(prediction: dict[str, Any]) -> list[dict[str, Any
             raise ValueError(f"{task_id} invalid attempt canonical identity")
         canonicals.append(canonical)
     return canonicals
+
+
+def _healthy_empty_text(canonical: dict[str, Any]) -> bool:
+    text = canonical.get("text") or {}
+    return (
+        canonical.get("status") in ("SUCCESS", "SUCCESS_WITH_WARNINGS")
+        and not canonical.get("exception")
+        and all(warning == "EMPTY_TEXT" for warning in canonical.get("warnings") or [])
+        and text.get("availability") == "AVAILABLE"
+        and isinstance(text.get("content"), str) and not text["content"].strip()
+        and not any((canonical.get(key) or {}).get("items") for key in
+                    ("tables", "formulas", "relations", "spatial_text"))
+        and not (canonical.get("supplemental_evidence") or {}).get("blocks")
+    )
+
+
+def is_image_only_prediction(canonical: dict[str, Any]) -> bool:
+    if not _healthy_empty_text(canonical):
+        return False
+    reading = canonical.get("reading_blocks") or {}
+    blocks = reading.get("items")
+    if reading.get("availability") != "AVAILABLE" or not isinstance(blocks, list) or not blocks:
+        return False
+    for block in blocks:
+        if (not isinstance(block, dict) or block.get("kind") != "image"
+                or not isinstance(block.get("text"), str) or block["text"].strip()
+                or not isinstance(block.get("image_id"), str) or not block["image_id"].strip()):
+            return False
+        reference = block.get("path")
+        if not isinstance(reference, str) or ":" in reference or '\\' in reference:
+            return False
+        path = PurePosixPath(reference)
+        if (path.is_absolute() or ".." in path.parts
+                or path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}):
+            return False
+    raw = canonical["text"].get("raw_content", "")
+    if not isinstance(raw, str):
+        return False
+    for block in blocks:
+        raw = raw.replace(f"![]({block['path']})", "")
+    return not raw.strip()
+
+
+def can_select_source_image(task: dict, previous: list[dict], canonical: dict) -> bool:
+    """Accept an actual visual result only after all independent text attempts were empty."""
+    hints = task.get("source_hints") or task.get("route_hints") or {}
+    contract = task.get("output_contract") or {}
+    if (hints.get("source_photo_candidate") is not True
+            or task.get("task_type") != "REGION_FALLBACK"
+            or task.get("capability_route") != "REGION_MULTIMODAL_PARSE"
+            or not task.get("source_id") or not task.get("input_image")
+            or contract.get("scope") != "region" or contract.get("structure_required")
+            or contract.get("required_structure_channels_any")
+            or set(contract.get("required") or []) - {"status", "text"}
+            or not previous or not is_image_only_prediction(canonical)):
+        return False
+    for attempt in previous:
+        earlier = attempt.get("canonical") or {}
+        if (attempt.get("accepted") is not False
+                or attempt.get("escalation_triggers") != ["EMPTY_TEXT_WHEN_REQUIRED"]
+                or not _healthy_empty_text(earlier)):
+            return False
+        earlier_reading = (earlier.get("reading_blocks") or {}).get("items")
+        earlier_raw_text = earlier["text"].get("raw_content", "")
+        if (earlier_reading or earlier_raw_text) and not is_image_only_prediction(earlier):
+            return False
+    return True
+
+
+def verified_source_image_selection(wrapper: dict, task: dict) -> bool:
+    if wrapper.get("selection_kind") != "SOURCE_IMAGE":
+        return False
+    canonicals = resolve_attempt_canonicals(wrapper)
+    attempts = wrapper["attempts"]
+    if (wrapper.get("terminal_fallback_applied") is not False
+            or wrapper.get("pipeline_failure") is not False or attempts[-1].get("accepted") is not True
+            or attempts[-1].get("escalation_triggers") != []
+            or len({a["provider"] for a in attempts}) != len(attempts)):
+        return False
+    return can_select_source_image(task, attempts[:-1], canonicals[-1])

@@ -159,6 +159,7 @@ def build_route_hints(task: dict[str, Any]) -> dict[str, Any]:
         result.update(
             {
                 "recover_region_text": True,
+                "source_photo_candidate": task.get("region_type") == "image" and hints.get("source_photo_candidate") is True,
                 "recover_region_structure": True,
             }
         )

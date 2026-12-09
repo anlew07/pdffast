@@ -398,6 +398,19 @@ def assemble_document(
             if wrapper.get("terminal_fallback_applied"):
                 common["render_policy"] = "PRESERVE_VISUAL_EMIT_UNRESOLVED_PLACEHOLDER"
                 mode = "REGION_PRESERVED_UNRESOLVED"
+            elif wrapper.get("selection_kind") == "SOURCE_IMAGE":
+                hints = (reg.get("raster_probe") or {}).get("probe_hints") or {}
+                image_index = reg.get("source_image_index")
+                source_identified = (type(image_index) is int and image_index >= 0) or any(
+                    isinstance(ref, str) and ref.startswith(("stage4:block:", "stage1:image:"))
+                    for ref in safe_list(reg.get("source_refs"))
+                )
+                if (reg.get("region_type") != "image"
+                        or hints.get("source_photo_candidate") is not True or not source_identified):
+                    raise ValueError(f"选中的图像缺少原始区域证据：{source_id}")
+                common["source_content_preserved"] = True
+                common["render_policy"] = "PRESERVE_CONFIRMED_IMAGE"
+                mode = "REGION_IMAGE_CONFIRMED"
             else:
                 common["render_policy"] = "PRESERVE_VISUAL_WITH_TEXT_ENRICHMENT"
                 mode = "REGION_TEXT_ENRICHMENT"
@@ -492,6 +505,11 @@ def assemble_document(
                     "deduplicate supplemental content when the source matches."
                 ),
             })
+            assessment = qg_page_by_num[pn].get("non_text_assessment") or {}
+            if any(cluster.get("cluster_id") == context_source_id
+                   and cluster.get("context_mode") == "contiguous_pdf_image_strips"
+                   for cluster in assessment.get("inline_raster_clusters") or []):
+                common["context_mode"] = "contiguous_pdf_image_strips"
             inline_contexts.append(common)
             for rec_id in member_image_record_ids + covered_image_record_ids:
                 rec = by_id[rec_id]
@@ -538,7 +556,7 @@ def assemble_document(
             page_fallback_image_refs += 1
         elif mode == "PAGE_LAYOUT_FALLBACK_SOURCE":
             page_layout_fallback_image_refs += 1
-        elif mode in {"REGION_TEXT_ENRICHMENT", "REGION_PRESERVED_UNRESOLVED"}:
+        elif mode in {"REGION_TEXT_ENRICHMENT", "REGION_PRESERVED_UNRESOLVED", "REGION_IMAGE_CONFIRMED"}:
             region_image_refs += 1
 
     # 为渲染器构建按页索引的路由信息。
@@ -583,7 +601,7 @@ def assemble_document(
         str(r.get("record_type") or "")
         for r in records
         if str((r.get("stage10_resolution") or {}).get("mode") or "")
-        in {"REGION_TEXT_ENRICHMENT", "REGION_PRESERVED_UNRESOLVED"}
+        in {"REGION_TEXT_ENRICHMENT", "REGION_PRESERVED_UNRESOLVED", "REGION_IMAGE_CONFIRMED"}
     )
     wrapper_count = len(selected_wrappers)
     source_files = {
@@ -630,6 +648,9 @@ def assemble_document(
             "page_ocr_fallback_count": sum(1 for x in page_fallbacks.values() if x.get("fallback_kind") == "OCR"),
             "page_layout_fallback_count": sum(1 for x in page_fallbacks.values() if x.get("fallback_kind") == "LAYOUT"),
             "region_fallback_count": len(region_fallbacks),
+            "region_confirmed_image_count": sum(
+                item["render_policy"] == "PRESERVE_CONFIRMED_IMAGE" for item in region_fallbacks.values()
+            ),
             "detached_region_fallback_count": sum(
                 1 for x in region_fallbacks.values() if not x.get("source_native_record_id")
             ),

@@ -16,6 +16,7 @@ from .fallback import (
     MODE_PAGE_FALLBACK,
     MODE_PAGE_LAYOUT_FALLBACK,
     MODE_PRESERVED_VISUAL,
+    MODE_REGION_IMAGE_CONFIRMED,
     MODE_REGION_TEXT,
     MODE_REGION_UNRESOLVED,
     build_inline_plan,
@@ -197,6 +198,7 @@ def build_rendered_document(doc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     page_fallback_duplicate_source_suppressed = 0
     rendered_page_fallback_task_ids: set[str] = set()
     region_text_rendered = 0
+    region_confirmed_image_rendered = 0
     region_unresolved_rendered = 0
     preserved_visual_rendered = 0
     table_rendered = 0
@@ -216,7 +218,11 @@ def build_rendered_document(doc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         task_id = str(overlay["task_id"])
         if task_id in rendered_inline_task_ids:
             return
-        text = render_inline_replacement(overlay) if replacement else render_inline_partial_supplement(overlay)
+        if inline_dispositions[task_id].get("duplicate_native_record_id"):
+            regions = ", ".join(overlay["member_region_ids"])
+            text = f"【保留图示｜第{overlay['page_number']}页｜区域={regions}】"
+        else:
+            text = render_inline_replacement(overlay) if replacement else render_inline_partial_supplement(overlay)
         if text:
             append_block(chunks, text)
             rendered_inline_task_ids.add(task_id)
@@ -261,7 +267,8 @@ def build_rendered_document(doc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
                 emit_unanchored_page_fallback(page_number)
 
     def emit_detached_regions_for_page(page_number: int, section_id: str) -> None:
-        nonlocal region_text_rendered, region_unresolved_rendered, detached_region_rendered_count
+        nonlocal region_text_rendered, region_confirmed_image_rendered, region_unresolved_rendered
+        nonlocal detached_region_rendered_count
         nonlocal content_record_count
         for ov in detached_regions_by_page.get(page_number, []):
             tid = str(ov.get("task_id") or "")
@@ -275,6 +282,9 @@ def build_rendered_document(doc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             if mode == MODE_REGION_UNRESOLVED:
                 region_unresolved_rendered += 1
                 disposition = "RENDERED_DETACHED_REGION_UNRESOLVED"
+            elif mode == MODE_REGION_IMAGE_CONFIRMED:
+                region_confirmed_image_rendered += 1
+                disposition = "RENDERED_DETACHED_REGION_IMAGE_CONFIRMED"
             else:
                 region_text_rendered += 1
                 disposition = "RENDERED_DETACHED_REGION_TEXT_ENRICHMENT"
@@ -389,17 +399,19 @@ def build_rendered_document(doc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
                     rendered_page_fallback_task_ids.add(primary_task_id)
                     if primary_task_id in page_overlay_by_task and has_wrapped_content(rendered):
                         rendered_fallback_task_id = primary_task_id
-            elif mode in {MODE_REGION_TEXT, MODE_REGION_UNRESOLVED, MODE_PRESERVED_VISUAL}:
+            elif mode in {MODE_REGION_TEXT, MODE_REGION_IMAGE_CONFIRMED, MODE_REGION_UNRESOLVED, MODE_PRESERVED_VISUAL}:
                 rendered, has_content = render_region_record(record, region_overlay_by_task)
                 content_record_count += int(has_content)
                 disposition = f"RENDERED_{mode}"
                 if mode == MODE_REGION_TEXT:
                     region_text_rendered += 1
+                elif mode == MODE_REGION_IMAGE_CONFIRMED:
+                    region_confirmed_image_rendered += 1
                 elif mode == MODE_REGION_UNRESOLVED:
                     region_unresolved_rendered += 1
                 else:
                     preserved_visual_rendered += 1
-                region_rendered = mode == MODE_REGION_UNRESOLVED or (
+                region_rendered = mode in {MODE_REGION_UNRESOLVED, MODE_REGION_IMAGE_CONFIRMED} or (
                     mode == MODE_REGION_TEXT
                     and "\n" in rendered
                 )
@@ -559,6 +571,7 @@ def build_rendered_document(doc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     expected_page_ocr = int(summary.get("page_ocr_fallback_count", expected_page))
     expected_page_layout = int(summary.get("page_layout_fallback_count", 0))
     expected_region = int(summary.get("region_fallback_count", 0))
+    expected_confirmed_image = int(summary.get("region_confirmed_image_count", 0))
     expected_detached_region = int(summary.get("detached_region_fallback_count", 0))
     expected_inline = int(summary.get("inline_context_count", 0))
     expected_terminal = int(summary.get("terminal_preserve_count", 0))
@@ -581,9 +594,14 @@ def build_rendered_document(doc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         validation_errors.append(
             f"PAGE layout fallback rendered={page_layout_fallback_rendered}, expected={expected_page_layout}"
         )
-    if region_text_rendered + region_unresolved_rendered != expected_region:
+    rendered_regions = region_text_rendered + region_confirmed_image_rendered + region_unresolved_rendered
+    if rendered_regions != expected_region:
         validation_errors.append(
-            f"REGION rendered={region_text_rendered + region_unresolved_rendered}, expected={expected_region}"
+            f"REGION rendered={rendered_regions}, expected={expected_region}"
+        )
+    if region_confirmed_image_rendered != expected_confirmed_image:
+        validation_errors.append(
+            f"confirmed images rendered={region_confirmed_image_rendered}, expected={expected_confirmed_image}"
         )
     if detached_region_rendered_count != expected_detached_region:
         validation_errors.append(
@@ -641,6 +659,7 @@ def build_rendered_document(doc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             "page_layout_fallback_rendered_count": page_layout_fallback_rendered,
             "page_fallback_duplicate_source_suppressed_count": page_fallback_duplicate_source_suppressed,
             "region_text_enrichment_rendered_count": region_text_rendered,
+            "region_confirmed_image_rendered_count": region_confirmed_image_rendered,
             "region_unresolved_placeholder_count": region_unresolved_rendered,
             "detached_region_rendered_count": detached_region_rendered_count,
             "preserved_visual_placeholder_count": preserved_visual_rendered,
@@ -657,6 +676,7 @@ def build_rendered_document(doc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             "page_ocr_fallback_count": expected_page_ocr,
             "page_layout_fallback_count": expected_page_layout,
             "region_fallback_count": expected_region,
+            "region_confirmed_image_count": expected_confirmed_image,
             "detached_region_fallback_count": expected_detached_region,
             "inline_context_count": expected_inline,
             "terminal_preserve_count": expected_terminal,

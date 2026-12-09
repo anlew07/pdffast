@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
-from pdffast.canonical.records import record_bbox_on_page, record_is_contained_on_page, record_pages
+from pdffast.canonical.records import finite_bbox, record_bbox_on_page, record_is_contained_on_page, record_pages
 
 from .markdown import (
     clean_markdown_text,
@@ -24,6 +24,8 @@ from .spatial import (
 
 MODE_REGION_TEXT = "REGION_TEXT_ENRICHMENT"
 MODE_REGION_UNRESOLVED = "REGION_PRESERVED_UNRESOLVED"
+MODE_REGION_IMAGE_CONFIRMED = "REGION_IMAGE_CONFIRMED"
+PRESERVE_CONFIRMED_IMAGE = "PRESERVE_CONFIRMED_IMAGE"
 MODE_PRESERVED_VISUAL = "PRESERVED_NATIVE_VISUAL"
 MODE_INLINE_MEMBER = "INLINE_CONTEXT_MEMBER"
 MODE_INLINE_COVERED = "INLINE_CONTEXT_COVERED"
@@ -32,6 +34,26 @@ MODE_PAGE_LAYOUT_FALLBACK = "PAGE_LAYOUT_FALLBACK_SOURCE"
 
 INLINE_REPLACEMENT_NOTE = "INLINE_CONTEXT_REPLACEMENT"
 INLINE_PARTIAL_NOTE = "INLINE_CONTEXT_PARTIAL_SUPPLEMENT"
+
+
+def _duplicate_strip_caption(overlay: dict[str, Any], records: list[dict[str, Any]]) -> str | None:
+    content = overlay.get("fallback_content") or {}
+    raw = " ".join(raw_or_content(content).split())
+    if not raw or any((content.get(k) or {}).get("items") for k in ("tables", "formulas", "relations")):
+        return None
+    edges = finite_bbox(overlay.get("source_bbox"))
+    if edges is None:
+        return None
+    # Stage8 将裁图坐标舍入到小数点后四位，原生词仍保留全精度。
+    x0, top, x1, bottom = edges
+    crop = {"x0": x0 - 0.00005, "top": top - 0.00005, "x1": x1 + 0.00005, "bottom": bottom + 0.00005}
+    for record in records:
+        if (record.get("record_type") == "paragraph"
+                and not str(record.get("effective_visibility") or "").startswith("suppressed_")
+                and record_is_contained_on_page(record, overlay["page_number"], crop)
+                and raw == " ".join(str(record.get("text") or "").split())):
+            return record["record_id"]
+    return None
 
 
 def build_inline_plan(doc: dict[str, Any], order_index: dict[str, int], records_by_id: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -43,6 +65,8 @@ def build_inline_plan(doc: dict[str, Any], order_index: dict[str, int], records_
     overlay_dispositions: dict[str, dict[str, Any]] = {}
 
     overlaps = []
+    protected_native_ids: set[str] = set()
+    duplicate_captions: dict[str, str] = {}
     partial_record_ids: set[str] = set()
     for ov in inline_overlays:
         if not isinstance(ov, dict):
@@ -68,6 +92,16 @@ def build_inline_plan(doc: dict[str, Any], order_index: dict[str, int], records_
             elif page in pages:
                 # 旧产物的完全覆盖标记仍需与物理页片段和裁剪框核对。
                 partial_ids.add(rid)
+        if ov.get("context_mode") == "contiguous_pdf_image_strips":
+            # 合裁可能完整覆盖原生标签。该标签须保留，即使 OCR 猜错或漏字。
+            protected_native_ids.update(
+                rid for rid in full_ids if records_by_id[rid].get("record_type") != "image_ref"
+            )
+            candidates = sorted(partial_ids | set(full_ids), key=order_index.__getitem__)
+            duplicate = _duplicate_strip_caption(ov, [records_by_id[rid] for rid in candidates])
+            if duplicate is not None:
+                duplicate_captions[tid] = duplicate
+                protected_native_ids.add(duplicate)
         overlaps.append((ov, full_ids, partial_ids))
         partial_record_ids.update(partial_ids)
 
@@ -76,7 +110,7 @@ def build_inline_plan(doc: dict[str, Any], order_index: dict[str, int], records_
         page = ov.get("page_number")
         # 多个裁剪框引用同一记录时，保留被任一裁剪框部分覆盖的原文。
         partial_ids = sorted(partial_ids | (set(full_ids) & partial_record_ids), key=order_index.__getitem__)
-        full_ids = [rid for rid in full_ids if rid not in partial_record_ids]
+        full_ids = [rid for rid in full_ids if rid not in partial_record_ids and rid not in protected_native_ids]
         if full_ids:
             anchor = min(full_ids, key=lambda rid: order_index.get(rid, 10**9))
             replacements_by_anchor[anchor].append(ov)
@@ -125,6 +159,8 @@ def build_inline_plan(doc: dict[str, Any], order_index: dict[str, int], records_
                 "page_number": ov.get("page_number"),
             }
 
+    for tid, rid in duplicate_captions.items():
+        overlay_dispositions[tid]["duplicate_native_record_id"] = rid
     return {
         "replacements_by_anchor": replacements_by_anchor,
         "partial_before": dict(partial_before),
@@ -225,6 +261,8 @@ def render_region_record(
         unresolved = "非文本区域未解析"
         preserved = "非文本区域"
 
+    if mode == MODE_REGION_IMAGE_CONFIRMED:
+        return f"【图示区域｜第{page}页{region_meta}｜保留原始图像】", False
     if mode == MODE_REGION_TEXT:
         fallback_content = res.get("fallback_content")
         if "fallback_content" not in res and overlay_by_task is not None:
@@ -333,6 +371,11 @@ def render_detached_region_overlay(overlay: dict[str, Any]) -> tuple[str, str, b
         return (
             f"【{unresolved}｜第{page}页{region_meta}｜{note}】",
             MODE_REGION_UNRESOLVED, False,
+        )
+    if overlay.get("render_policy") == PRESERVE_CONFIRMED_IMAGE:
+        return (
+            f"【图示区域｜第{page}页{region_meta}｜保留原始图像｜{note}】",
+            MODE_REGION_IMAGE_CONFIRMED, False,
         )
 
     fallback_content = overlay.get("fallback_content")

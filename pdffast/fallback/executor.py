@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterator
 
 from pdffast.errors import ExecutionTimeoutError
 from pdffast.fallback.policy import ProviderExecutionPlan
+from pdffast.fallback.predictions import can_select_source_image
 from pdffast.providers.base import (
     Provider, ProviderAssetIntegrityError, ProviderTask, RawProviderResult,
 )
@@ -317,6 +318,13 @@ def execute_provider_plan(
                         (False, ["PROVIDER_STARTUP_FAILED"]) if startup_error is not None
                         else _evaluate(canonical, task)
                     )
+                    if (
+                        triggers == ["EMPTY_TEXT_WHEN_REQUIRED"]
+                        and state["next_index"] + 1 == len(_provider_chain(task))
+                        and can_select_source_image(task, state["attempts"], canonical)
+                    ):
+                        accepted, triggers = True, []
+                        state["selection_kind"] = "SOURCE_IMAGE"
                     attempt = {
                         "provider": provider_name,
                         "chain_index": state["next_index"],
@@ -402,6 +410,8 @@ def execute_provider_plan(
             "attempts": state["attempts"],
             "selected_canonical": state["selected_canonical"],
         }
+        if "selection_kind" in state:
+            wrapper["selection_kind"] = state["selection_kind"]
         if not compact_selected_predictions:
             # 完整模式继续提供旧调用方使用的字段别名。
             wrapper["canonical_prediction"] = state["selected_canonical"]

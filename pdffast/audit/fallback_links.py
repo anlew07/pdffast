@@ -10,9 +10,25 @@ from pdffast.canonical.records import record_pages
 from pdffast.render.fallback import (
     MODE_PAGE_FALLBACK,
     MODE_PAGE_LAYOUT_FALLBACK,
+    MODE_REGION_IMAGE_CONFIRMED,
     MODE_REGION_TEXT,
     MODE_REGION_UNRESOLVED,
+    PRESERVE_CONFIRMED_IMAGE,
 )
+
+
+def confirmed_image_source_matches(overlay: dict[str, Any], region: dict[str, Any]) -> bool:
+    source = overlay.get("quality_gate_region") or {}
+    return (
+        region.get("region_type") == source.get("region_type") == "image"
+        and source.get("region_id") == overlay.get("source_id")
+        and source.get("source_refs") == region.get("source_refs")
+        and source.get("source_image_index") == region.get("source_image_index")
+        and overlay.get("terminal_fallback_applied") is False
+        and overlay.get("pipeline_failure") is False
+        and overlay.get("source_content_preserved") is True
+        and bool(overlay.get("selected_provider"))
+    )
 
 
 def check_anchored_region_links(
@@ -50,6 +66,12 @@ def check_anchored_region_links(
         record = canonical_by_id.get(record_id) or {}
         resolution = record.get("stage10_resolution") or {}
         mode = MODE_REGION_UNRESOLVED if overlay.get("terminal_fallback_applied") else MODE_REGION_TEXT
+        if overlay.get("render_policy") == PRESERVE_CONFIRMED_IMAGE:
+            mode = MODE_REGION_IMAGE_CONFIRMED
+            if (record.get("record_type") != "image_ref"
+                    or resolution.get("render_policy") != PRESERVE_CONFIRMED_IMAGE
+                    or not confirmed_image_source_matches(overlay, source_region or {})):
+                errors.append(f"已确认图像与原始图像来源不一致：{task_id}")
         if (
             not task_id or not source_region or source_region["page_number"] != page
             or source_region.get("action") != "REGION_FALLBACK_REQUIRED"
@@ -70,10 +92,12 @@ def check_anchored_region_links(
         if "fallback_content" in resolution and resolution["fallback_content"] != overlay.get("fallback_content"):
             errors.append(f"区域回退正文与选中结果不一致：{task_id}")
 
-        if check_rendered_tasks:
+        if check_rendered_tasks or mode == MODE_REGION_IMAGE_CONFIRMED:
             entry = dispositions.get(record_id) or {}
             if entry.get("rendered_fallback_task_id") != task_id or entry.get("page_numbers") != [page]:
                 errors.append(f"未在对应页和记录上渲染区域回退：{task_id}")
+            if (mode == MODE_REGION_IMAGE_CONFIRMED) != (entry.get("disposition") == "RENDERED_REGION_IMAGE_CONFIRMED"):
+                errors.append(f"已确认图像的渲染类型与任务不一致：{task_id}")
     return errors
 
 

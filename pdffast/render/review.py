@@ -64,6 +64,7 @@ def main() -> int:
     print(f"  Layout            | {s['page_layout_fallback_rendered_count']}")
     print(f"PAGE source dedup   | {s['page_fallback_duplicate_source_suppressed_count']}")
     print(f"REGION enrichment   | {s['region_text_enrichment_rendered_count']}")
+    print(f"REGION image        | {s['region_confirmed_image_rendered_count']}")
     print(f"REGION unresolved   | {s['region_unresolved_placeholder_count']}")
     print(f"REGION detached     | {s['detached_region_rendered_count']}")
     print(f"Preserved visuals   | {s['preserved_visual_placeholder_count']}")

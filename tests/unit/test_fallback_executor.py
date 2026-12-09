@@ -661,3 +661,74 @@ def test_input_is_prepared_at_dispatch_after_validation_and_only_once_per_task(t
         ("render", "one"), ("execute", first, "one"), ("render", "two"), ("execute", first, "two"),
         ("execute", second, "one"),
     ]
+
+
+@pytest.mark.parametrize("variant, expected", [
+    ("photo", "SOURCE_IMAGE"), ("later_text", "text"), ("earlier_text", "text"),
+    ("not_photo", None), ("empty", None), ("error", None), ("hidden_table", None),
+    ("mixed_blocks", None), ("required_structure", None), ("only_one_attempt", None),
+    ("empty_block", None), ("caption", None), ("earlier_raw_text", None),
+    ("unsafe_reference", None), ("non_image_reference", None), ("raw_text", None),
+    ("raw_image_link_only", None), ("degraded_output", None),
+])
+def test_source_photo_needs_healthy_full_chain_and_positive_image_block(tmp_path, variant, expected):
+    from pdffast.fallback.policy import ProviderExecutionPlan
+
+    primary, last = "rapidocr_ch_light", "mineru_local"
+    chain = [last] if variant == "only_one_attempt" else [primary, last]
+    task = _task("region", chain, terminal=True)
+    task["source_hints"] = {"source_photo_candidate": variant != "not_photo"}
+    task["output_contract"]["scope"] = "region"
+    if variant == "required_structure":
+        task["output_contract"]["required_structure_channels_any"] = ["reading_blocks"]
+    first = _canonical("region", primary, "A1" if variant == "earlier_text" else "")
+    if variant == "earlier_raw_text":
+        first["text"]["raw_content"] = "unreconciled label"
+    if variant == "error":
+        first = RuntimeError("recognizer unavailable")
+    final = _canonical("region", last, "A1" if variant == "later_text" else "")
+    block = {"kind": "image", "image_id": "img1", "path": "images/crop.jpg", "text": ""}
+    final["reading_blocks"] = {"availability": "AVAILABLE", "items": [block]}
+    if variant == "empty":
+        final["reading_blocks"]["items"] = []
+    elif variant == "mixed_blocks":
+        final["reading_blocks"]["items"].append({"kind": "table"})
+    elif variant == "hidden_table":
+        final["tables"] = {"availability": "AVAILABLE", "items": [{"text": "123"}]}
+    elif variant == "empty_block":
+        final["reading_blocks"]["items"] = [{"kind": "image"}]
+    elif variant == "caption":
+        block["text"] = "Figure 1"
+    elif variant == "unsafe_reference":
+        block["path"] = "../photo.jpg"
+    elif variant == "non_image_reference":
+        block["path"] = "images/note.txt"
+    elif variant == "raw_text":
+        final["text"]["raw_content"] = "Figure 1"
+    elif variant == "raw_image_link_only":
+        final["text"]["raw_content"] = "![](images/crop.jpg)"
+        final["reading_blocks"] = {"availability": "NOT_EMITTED", "items": []}
+    elif variant == "degraded_output":
+        final["warnings"] = ["PARTIALLY_READ"]
+    workers = {primary: FakeProvider(primary, {"region": first}), last: FakeProvider(last, {"region": final})}
+    result = execute_provider_plan(
+        execution_plan=ProviderExecutionPlan({"source_file": "fixture.pdf", "tasks": [task]}),
+        provider_configs={
+            primary: {"kind": "rapidocr", "runtime_enabled": True},
+            last: {"kind": "mineru_worker", "runtime_enabled": True},
+        },
+        registry=FakeRegistry(workers), normalizer=lambda raw, task, **kwargs: raw.payload,
+        output_dir=tmp_path, compact_selected_predictions=True,
+    )
+    wrapper = result.selected_predictions[0]
+    if expected == "SOURCE_IMAGE":
+        assert wrapper.get("selection_kind") == "SOURCE_IMAGE"
+        assert wrapper["selected_provider"] == last
+        assert [a["accepted"] for a in wrapper["attempts"]] == [False, True]
+        assert result.manifest["summary"]["accepted_task_count"] == 1
+    elif expected == "text":
+        assert "selection_kind" not in wrapper
+        assert wrapper["selected_canonical"]["text"]["content"] == "A1"
+    else:
+        assert wrapper["terminal_fallback_applied"] is True
+        assert wrapper["selected_canonical"] is None

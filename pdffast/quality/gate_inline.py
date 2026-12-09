@@ -22,6 +22,7 @@ INLINE_CLUSTER_MIN_MEMBERS = 2
 INLINE_SINGLETON_MIN_VERTICAL_OVERLAP_RATIO = 0.50
 INLINE_SINGLETON_MIN_HORIZONTAL_OVERLAP_RATIO = 0.25
 INLINE_SINGLETON_MAX_TIGHT_GAP_PT = 12.0
+PDF_IMAGE_EDGE_TOLERANCE_PT = 0.05
 INLINE_CONTEXT_COVERAGE_RATIO = 0.95
 INLINE_CONTEXT_MAX_COVERED_AREA_RATIO = SMALL_NON_TEXT_MAX_AREA_RATIO
 
@@ -146,6 +147,69 @@ def _nearest_accounted_text_context(page: dict[str, Any], tiny_bbox: dict[str, A
     return best[1] if best else None
 
 
+def _adjoining_image_strips(upper: dict[str, Any], lower: dict[str, Any]) -> bool:
+    """匹配 PDF 导出器把一幅栅格切成的等宽、等高水平条带。"""
+    a = _bbox_union_dict([upper.get("bbox")])
+    b = _bbox_union_dict([lower.get("bbox")])
+    if a is None or b is None:
+        return False
+    height = a["bottom"] - a["top"]
+    tolerance = PDF_IMAGE_EDGE_TOLERANCE_PT
+    return (
+        abs(upper["source_image_index"] - lower["source_image_index"]) == 1
+        and 0 < height <= (a["x1"] - a["x0"]) / 3
+        and abs(a["x0"] - b["x0"]) <= tolerance
+        and abs(a["x1"] - b["x1"]) <= tolerance
+        and abs(height - (b["bottom"] - b["top"])) <= tolerance
+        and abs(a["bottom"] - b["top"]) <= tolerance
+    )
+
+
+def _image_strip_members(tiny: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    images = sorted(
+        (r for r in tiny if r.get("region_type") == "image"
+         and isinstance(r.get("source_image_index"), int)),
+        key=lambda r: r["source_image_index"],
+    )
+    members: dict[str, list[dict[str, Any]]] = {}
+    run: list[dict[str, Any]] = []
+    direction = 0
+    for image in images:
+        if run:
+            if _adjoining_image_strips(run[-1], image):
+                step = 1
+            elif _adjoining_image_strips(image, run[-1]):
+                step = -1
+            else:
+                step = 0
+            if not step or (direction and step != direction):
+                run = []
+                direction = 0
+            else:
+                direction = step
+        run.append(image)
+        if len(run) == 2:
+            members[run[0]["region_id"]] = run
+        if len(run) >= 2:
+            members[image["region_id"]] = run
+    return members
+
+
+def _include_cut_context_words(
+    crop: dict[str, float], page: dict[str, Any], contexts: list[dict[str, Any]],
+) -> dict[str, float]:
+    # 只扩大到这次裁图切中的已归账词边界，不把整个相邻段落卷入 OCR。
+    boxes = [crop]
+    for word in page.get("word_records") or []:
+        bbox = word.get("bbox") or {}
+        if word.get("accounting_status") != "ACCOUNTED_TEXT" or not _bbox_coverage_ratio(bbox, crop):
+            continue
+        if any(_bbox_coverage_ratio(bbox, ctx["bbox"]) >= INLINE_CONTEXT_COVERAGE_RATIO
+               for ctx in contexts):
+            boxes.append(bbox)
+    return _clip_expand_bbox(_bbox_union_dict(boxes), page, 0.0)
+
+
 def build_inline_raster_clusters(
     page: dict[str, Any],
     assessments: list[dict[str, Any]],
@@ -156,18 +220,31 @@ def build_inline_raster_clusters(
         return []
 
     raw_groups: dict[str, dict[str, Any]] = {}
+    strips = _image_strip_members(tiny)
+    processed = set()
     for item in tiny:
-        b = item.get("bbox") or {}
+        rid = item.get("region_id")
+        if rid in processed:
+            continue
+        members = strips.get(rid, [item])
+        processed.update(m.get("region_id") for m in members)
+        b = _bbox_union_dict([m.get("bbox") for m in members])
+        if b is None:
+            continue
         ctx = _nearest_accounted_text_context(page, b)
         if not ctx:
             continue
         ctx_id = str(ctx.get("region_id") or "")
         if not ctx_id:
             continue
-        evidence = _inline_context_affinity(b, ctx.get("bbox") or {})
         slot = raw_groups.setdefault(ctx_id, {"context_regions": [ctx], "members": [], "member_evidence": {}})
-        slot["members"].append(item)
-        slot["member_evidence"][str(item.get("region_id"))] = evidence
+        for member in sorted(members, key=lambda m: safe_float(m["bbox"]["top"])):
+            member_id = member["region_id"]
+            evidence = _inline_context_affinity(member["bbox"], ctx["bbox"])
+            if len(members) > 1:
+                evidence["contiguous_image_strip"] = True
+            slot["members"].append(member)
+            slot["member_evidence"][member_id] = evidence
 
     # 同一视觉行的栅格成员可跨相邻原生文本块合并。
     groups = list(raw_groups.values())
@@ -234,6 +311,9 @@ def build_inline_raster_clusters(
         context_bbox = _localized_inline_context_bbox(page, member_bbox, context_regions)
         if not context_bbox:
             continue
+        if any(member.get("region_id") in strips for member in members):
+            mode = "contiguous_pdf_image_strips"
+            context_bbox = _include_cut_context_words(context_bbox, page, context_regions)
         cluster_id = f"p{page_number:04d}_inline_context_{seq:03d}"
         seq += 1
         reason = (

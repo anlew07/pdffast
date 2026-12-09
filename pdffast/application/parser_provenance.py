@@ -12,7 +12,7 @@ from typing import Any
 
 from pdffast.fallback.executor import ProviderExecutionResult
 from pdffast.fallback.policy import ProviderExecutionPlan
-from pdffast.fallback.predictions import resolve_attempt_canonicals
+from pdffast.fallback.predictions import resolve_attempt_canonicals, verified_source_image_selection
 from pdffast.runtime import check_parse_cancelled
 
 SCHEMA_VERSION = "1.0"
@@ -106,7 +106,11 @@ def collect_execution_statistics(
             and failure is ref["pipeline_failure"],
             f"{task_id} outcome differs from index",
         )
-        resolve_attempt_canonicals(item)
+        if item.get("selection_kind") == "SOURCE_IMAGE":
+            _require(len(attempts) == len(chain) and verified_source_image_selection(item, task),
+                     f"{task_id} invalid source image selection")
+        else:
+            resolve_attempt_canonicals(item)
         for position, attempt in enumerate(attempts):
             name = attempt["provider"]
             _require(

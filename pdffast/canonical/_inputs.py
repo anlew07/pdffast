@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from pdffast.fallback import predictions
+
 
 def load_json(path: Path) -> dict[str, Any]:
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -119,7 +121,7 @@ def validate_inputs(
             raise ValueError(f"已选预测包含执行失败：{tid}")
         ptask = plan_by_id[tid]
         index_item = index_by_id[tid]
-        for key in ("selected_provider", "terminal_fallback_applied", "pipeline_failure"):
+        for key in ("selected_provider", "terminal_fallback_applied", "pipeline_failure", "selection_kind"):
             if key in index_item and index_item[key] != w.get(key):
                 raise ValueError(f"selected-index 与预测包装不一致：{tid} field={key}")
         for key in ("task_type", "page_number", "source_id", "capability_route"):
@@ -127,6 +129,9 @@ def validate_inputs(
                 raise ValueError(f"task metadata 不一致：{tid} field={key} wrapper={w.get(key)} plan={ptask.get(key)}")
         terminal = bool(w.get("terminal_fallback_applied"))
         canonical = w.get("selected_canonical")
+        visual = w.get("selection_kind") == "SOURCE_IMAGE"
+        if visual and (terminal or not predictions.verified_source_image_selection(w, ptask)):
+            raise ValueError(f"选中的图像缺少识别证据：{tid}")
         if terminal:
             if str(w.get("task_type")) != "REGION_FALLBACK":
                 raise ValueError(f"仅 REGION 允许 terminal preserve：{tid}")
@@ -137,7 +142,7 @@ def validate_inputs(
         else:
             if not isinstance(canonical, dict):
                 raise ValueError(f"非 terminal task 缺少 selected_canonical：{tid}")
-            if not nonempty_text(canonical):
+            if not visual and not nonempty_text(canonical):
                 raise ValueError(f"非 terminal task selected text 为空：{tid}")
             provider = canonical.get("provider")
             provider_name = provider.get("name") if isinstance(provider, Mapping) else provider

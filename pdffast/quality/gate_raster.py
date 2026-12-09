@@ -9,6 +9,7 @@ from typing import Any
 from .gate_page import (
     REGION_ACTION_PAGE_OCR,
     REGION_ACTION_PRESERVE,
+    REGION_SMALL,
     REGION_TINY_FRAGMENT,
     safe_float,
     safe_int,
@@ -141,6 +142,26 @@ def _max_true_run(flags: list[bool]) -> int:
     return best
 
 
+def _continuous_color_ratio(rgb: Any) -> float:
+    """Estimate the area of smoothly shaded color, excluding flat fills and sharp edges."""
+    sample = rgb.copy()
+    sample.thumbnail((96, 96))
+    width, height = sample.size
+    if width < 2 or height < 2:
+        return 0.0
+    luminance = sample.convert("L").tobytes()
+    pixels = sample.get_flattened_data() if hasattr(sample, "get_flattened_data") else sample.getdata()
+    smooth = 0
+    for index, color in enumerate(pixels):
+        if index < width or index % width == 0 or max(color) - min(color) < 16:
+            continue
+        dx = abs(luminance[index] - luminance[index - 1])
+        dy = abs(luminance[index] - luminance[index - width])
+        if 0 < dx <= 18 and 0 < dy <= 18:
+            smooth += 1
+    return smooth / ((width - 1) * (height - 1))
+
+
 def _raster_metrics(ImageFilter: Any, rgb: Any) -> dict[str, Any]:
     """使用轻量图像特征估计栅格区域的信息量。"""
     # 限制参与分析的像素数，保留粗粒度特征。
@@ -242,14 +263,20 @@ def _raster_metrics(ImageFilter: Any, rgb: Any) -> dict[str, Any]:
     structure_score = 0.62 * line_score + 0.20 * edge_score + 0.18 * band_score
     entropy_score = clamp01((entropy - 4.0) / 3.0)
     std_score = clamp01((gray_std - 18.0) / 52.0)
+    photo_line_penalty = 0.22 * line_score
     photo_score = clamp01(
         0.45 * entropy_score
         + 0.30 * std_score
         + 0.20 * edge_score
-        - 0.22 * line_score
+        - photo_line_penalty
         - 0.08 * band_score
     )
 
+    may_be_photo = (
+        entropy >= AUXILIARY_PHOTO_MIN_ENTROPY
+        and text_score < AUXILIARY_PHOTO_MAX_TEXT_SCORE
+        and photo_score + photo_line_penalty >= AUXILIARY_PHOTO_MIN_SCORE
+    )
     return {
         "gray_mean": round(mean, 4),
         "gray_std": round(gray_std, 4),
@@ -267,6 +294,8 @@ def _raster_metrics(ImageFilter: Any, rgb: Any) -> dict[str, Any]:
         "text_score": round(text_score, 6),
         "structure_score": round(structure_score, 6),
         "photo_score": round(photo_score, 6),
+        "photo_line_penalty": round(photo_line_penalty, 6),
+        "continuous_color_ratio": round(_continuous_color_ratio(work), 6) if may_be_photo else None,
         "low_information": bool(low_information),
         "analysis_width": pw,
         "analysis_height": ph,
@@ -292,14 +321,27 @@ def _classify_raster_probe(
 
     text_like = text_score >= TEXT_SCORE_THRESHOLD and row_bands >= MIN_TEXT_ROW_BANDS
     structure_like = structure_score >= STRUCTURE_SCORE_THRESHOLD and line_ratio >= MIN_STRUCTURE_LINE_RATIO
+    # Long runs of dark pixels also occur in shaded photographs. Let the existing
+    # OCR chain check compact color images before allowing an image-only result.
+    small_color_image = (
+        geometry_classification == REGION_SMALL
+        and not fragment_cluster_member
+        and entropy >= AUXILIARY_PHOTO_MIN_ENTROPY
+        and safe_float(metrics.get("continuous_color_ratio")) >= 0.20
+        and photo_score + safe_float(metrics.get("photo_line_penalty")) >= AUXILIARY_PHOTO_MIN_SCORE
+    )
+    source_photo_candidate = (
+        small_color_image and text_score < AUXILIARY_PHOTO_MAX_TEXT_SCORE
+        and row_bands == 0 and metrics.get("column_band_count") == 0
+    )
     photo_like = photo_score >= AUXILIARY_PHOTO_MIN_SCORE and entropy >= AUXILIARY_PHOTO_MIN_ENTROPY
     clear_auxiliary_photo = (
-        photo_like
-        and text_score < AUXILIARY_PHOTO_MAX_TEXT_SCORE
+        photo_like and text_score < AUXILIARY_PHOTO_MAX_TEXT_SCORE and not small_color_image
     )
 
     hints = {
         "text_like": bool(text_like),
+        "source_photo_candidate": source_photo_candidate,
         "structure_like": bool(structure_like),
         "photo_like": bool(photo_like),
         "conflicting_signals": bool(sum([text_like, structure_like, photo_like]) >= 2),

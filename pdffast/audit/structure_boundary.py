@@ -8,10 +8,11 @@ from typing import Any
 
 from pdffast.canonical.builder import canonical_digest
 from pdffast.canonical.records import record_is_contained_on_page, record_pages
+from pdffast.render.fallback import MODE_REGION_IMAGE_CONFIRMED, PRESERVE_CONFIRMED_IMAGE
 from pdffast.render.llm_ready import build_rendered_document
 
 from .document_units import audit_document_units
-from .fallback_links import check_anchored_region_links, check_page_links
+from .fallback_links import check_anchored_region_links, check_page_links, confirmed_image_source_matches
 
 VERSION = "0.1.6"
 ARTIFACT_STAGE = "10.2.1"
@@ -252,7 +253,7 @@ def audit(native: dict[str, Any], qg: dict[str, Any], canonical: dict[str, Any],
     # 排除 table_ref，避免区域 OCR 替换已经恢复的原生表格。
     # 将来新增的未知视觉类型需保留 *_ref 形式，
     # 并与原生文本流中的记录类型和 ID 完全一致。
-    region_modes = {"REGION_TEXT_ENRICHMENT", "REGION_PRESERVED_UNRESOLVED"}
+    region_modes = {"REGION_TEXT_ENRICHMENT", "REGION_PRESERVED_UNRESOLVED", MODE_REGION_IMAGE_CONFIRMED}
     region_records = [
         r for r in canonical_records
         if str((r.get("stage10_resolution") or {}).get("mode") or "") in region_modes
@@ -333,6 +334,11 @@ def audit(native: dict[str, Any], qg: dict[str, Any], canonical: dict[str, Any],
         entry = detached_manifest.get(tid) or {}
         if entry.get("page_number") != ov.get("page_number") or entry.get("source_id") != source_id:
             reasons.append("独立区域的渲染页码或来源不匹配")
+        confirmed_image = ov.get("render_policy") == PRESERVE_CONFIRMED_IMAGE
+        if confirmed_image and not confirmed_image_source_matches(ov, qgr):
+            reasons.append("已确认图像与原始图像来源不一致")
+        if confirmed_image != (entry.get("disposition") == "RENDERED_DETACHED_REGION_IMAGE_CONFIRMED"):
+            reasons.append("已确认图像的渲染类型与独立任务不一致")
         if reasons:
             detached_region_issues.append({
                 "task_id": tid,
@@ -340,6 +346,13 @@ def audit(native: dict[str, Any], qg: dict[str, Any], canonical: dict[str, Any],
                 "reasons": reasons,
             })
 
+    confirmed_image_count = sum(ov.get("render_policy") == PRESERVE_CONFIRMED_IMAGE for ov in region_overlays)
+    confirmed_image_count_matches = (
+        confirmed_image_count == (canonical.get("summary") or {}).get("region_confirmed_image_count", 0)
+        and confirmed_image_count == (manifest.get("summary") or {}).get("region_confirmed_image_rendered_count", 0)
+    )
+    if not confirmed_image_count_matches:
+        errors.append("已确认图像的区域任务数与规范文档或渲染清单不一致")
     expected_region_overlay_count = int((canonical.get("summary") or {}).get("region_fallback_count", len(region_overlays)))
     if len(region_overlays) != expected_region_overlay_count:
         errors.append(
@@ -579,6 +592,7 @@ def audit(native: dict[str, Any], qg: dict[str, Any], canonical: dict[str, Any],
             "native_route_paragraph_count": len(native_page_paragraph_ids),
             "region_fallback_record_count": len(region_records),
             "region_fallback_overlay_count": len(region_overlays),
+            "region_confirmed_image_count": confirmed_image_count,
             "detached_region_fallback_count": len(detached_region_overlays),
             "region_fallback_record_type_counts": dict(region_record_type_counts),
             "inline_context_count": len(inline_overlays),
@@ -604,6 +618,7 @@ def audit(native: dict[str, Any], qg: dict[str, Any], canonical: dict[str, Any],
             # 兼容旧名称的别名。从 v0.1.3 起以上方职责名称为准。
             "region_only_on_original_image_ref_anchors": not bad_region_types and not bad_region_position and not region_link_errors,
             "region_anchor_order_monotonic": region_processing_order_ok,
+            "region_confirmed_image_count_matches": confirmed_image_count_matches,
             "detached_region_overlays_are_source_only_and_rendered": not detached_region_issues,
             "region_accounting_closes_anchored_plus_detached": len(region_records) + len(detached_region_overlays) == len(region_overlays),
             "inline_suppression_subset_of_fully_contained": inline_suppressed_ids.issubset(inline_full_ids),
