@@ -12,26 +12,6 @@ import time
 import traceback
 from pathlib import Path
 
-protocol_out = sys.stdout
-
-if "__file__" in globals():
-    # 单独保留协议描述符，避免本地库写入 fd 1 时污染响应。
-    _protocol_fd = os.dup(sys.stdout.fileno())
-    protocol_out = os.fdopen(_protocol_fd, "w", buffering=1, encoding="utf-8")
-    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-    sys.stdout = sys.stderr
-
-if "capture_supplemental" not in globals():
-    # 隔离解释器不搜索脚本目录。按受信任的同目录路径加载辅助逻辑。
-    _program_directory = Path(__file__).resolve().parent
-    runpy.run_path(str(_program_directory / "mineru_logging.py"))
-    capture_supplemental = runpy.run_path(
-        str(_program_directory / "mineru_capture.py")
-    )["capture_supplemental"]
-
-def emit(payload):
-    protocol_out.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    protocol_out.flush()
 
 def package_version(name):
     try:
@@ -60,119 +40,152 @@ def collect_refs(root, md_path):
             refs.append(str(matches[0]))
     return refs
 
-try:
+
+def parse_request(cmd, capture_supplemental):
+    started = time.perf_counter()
+    input_path = Path(str(cmd["input"]))
+    raw_output_dir = Path(str(cmd["output_dir"]))
+    output_root = raw_output_dir / "mineru_output"
+    if output_root.exists():
+        shutil.rmtree(output_root)
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    backend = str(cmd.get("backend") or "pipeline")
+    parse_method = str(cmd.get("parse_method") or "ocr")
+    lang = str(cmd.get("lang") or "ch")
+    formula_enable = bool(cmd.get("formula_enable", True))
+    table_enable = bool(cmd.get("table_enable", True))
+    stem = input_path.stem
+
+    # MinerU、tqdm 和日志输出走标准错误，JSONL 响应使用独立的协议描述符。
     with contextlib.redirect_stdout(sys.stderr):
-        import torch
-        import torchvision
         from mineru.cli.common import do_parse, read_fn
-        from mineru.backend.pipeline.pipeline_analyze import doc_analyze_streaming
-    emit({
-        "status": "READY",
-        "provider_kind": "mineru_worker",
-        "package": "mineru",
-        "package_version": package_version("mineru"),
-        "sys_executable": sys.executable,
-        "sys_prefix": sys.prefix,
-    })
-except Exception as e:
-    emit({
-        "status": "INIT_FAILED",
-        "error": f"{type(e).__name__}: {e}",
-        "traceback": traceback.format_exc(),
-    })
-    raise
 
-for raw_line in sys.stdin:
-    raw_line = raw_line.strip()
-    if not raw_line:
-        continue
-    try:
-        cmd = json.loads(raw_line)
-        op = str(cmd.get("op") or "")
-        if op == "ping":
-            emit({
-                "status": "PONG",
-                "nonce": cmd.get("nonce"),
-                "sys_executable": sys.executable,
-                "sys_prefix": sys.prefix,
-            })
-            continue
-        if op == "close":
-            emit({"status": "BYE"})
-            break
-        if op != "parse":
-            emit({"status": "BAD_COMMAND", "op": op})
-            continue
-
-        started = time.perf_counter()
-        input_path = Path(str(cmd["input"]))
-        raw_output_dir = Path(str(cmd["output_dir"]))
-        output_root = raw_output_dir / "mineru_output"
-        if output_root.exists():
-            shutil.rmtree(output_root)
-        output_root.mkdir(parents=True, exist_ok=True)
-
-        backend = str(cmd.get("backend") or "pipeline")
-        parse_method = str(cmd.get("parse_method") or "ocr")
-        lang = str(cmd.get("lang") or "ch")
-        formula_enable = bool(cmd.get("formula_enable", True))
-        table_enable = bool(cmd.get("table_enable", True))
-        stem = input_path.stem
-
-        # MinerU、tqdm 和日志输出走标准错误，JSONL 响应使用独立的协议描述符。
-        with contextlib.redirect_stdout(sys.stderr):
-            from mineru.cli.common import do_parse, read_fn
-
-            pdf_bytes = read_fn(input_path)
-            kwargs = {
-                "output_dir": str(output_root),
-                "pdf_file_names": [stem],
-                "pdf_bytes_list": [pdf_bytes],
-                "p_lang_list": [lang],
-                "backend": backend,
-                "parse_method": parse_method,
-                "formula_enable": formula_enable,
-                "table_enable": table_enable,
-                "f_draw_layout_bbox": False,
-                "f_draw_span_bbox": False,
-                "f_dump_md": True,
-                "f_dump_middle_json": True,
-                "f_dump_model_output": False,
-                "f_dump_orig_pdf": False,
-                "f_dump_content_list": True,
-            }
-            sig = inspect.signature(do_parse)
-            accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-            if not accepts_varkw:
-                kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
-            import mineru.cli.common as mineru_common
-            with capture_supplemental(mineru_common, cmd.get("physical_page"), cmd.get("task_id")) as supplemental_evidence:
-                do_parse(**kwargs)
-
-        md_path = find_best_markdown(output_root, stem)
-        if md_path is None:
-            files = [str(p.relative_to(output_root)) for p in output_root.rglob("*") if p.is_file()]
-            raise FileNotFoundError(
-                "MinerU 未生成 Markdown；output files=" + json.dumps(files[:80], ensure_ascii=False)
-            )
-        refs = collect_refs(output_root, md_path)
-        text = md_path.read_text(encoding="utf-8", errors="replace")
-        emit({
-            "status": "SUCCESS",
-            "markdown_path": str(md_path),
-            "raw_refs": refs,
-            "elapsed_seconds": time.perf_counter() - started,
+        pdf_bytes = read_fn(input_path)
+        kwargs = {
+            "output_dir": str(output_root),
+            "pdf_file_names": [stem],
+            "pdf_bytes_list": [pdf_bytes],
+            "p_lang_list": [lang],
             "backend": backend,
             "parse_method": parse_method,
-            "lang": lang,
             "formula_enable": formula_enable,
             "table_enable": table_enable,
-            "char_count": len(text),
-            "supplemental_evidence": supplemental_evidence,
+            "f_draw_layout_bbox": False,
+            "f_draw_span_bbox": False,
+            "f_dump_md": True,
+            "f_dump_middle_json": True,
+            "f_dump_model_output": False,
+            "f_dump_orig_pdf": False,
+            "f_dump_content_list": True,
+        }
+        sig = inspect.signature(do_parse)
+        accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if not accepts_varkw:
+            kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        import mineru.cli.common as mineru_common
+        with capture_supplemental(mineru_common, cmd.get("physical_page"), cmd.get("task_id")) as supplemental_evidence:
+            do_parse(**kwargs)
+
+    md_path = find_best_markdown(output_root, stem)
+    if md_path is None:
+        files = [str(p.relative_to(output_root)) for p in output_root.rglob("*") if p.is_file()]
+        raise FileNotFoundError(
+            "MinerU 未生成 Markdown；output files=" + json.dumps(files[:80], ensure_ascii=False)
+        )
+    refs = collect_refs(output_root, md_path)
+    text = md_path.read_text(encoding="utf-8", errors="replace")
+    return {
+        "status": "SUCCESS",
+        "markdown_path": str(md_path),
+        "raw_refs": refs,
+        "elapsed_seconds": time.perf_counter() - started,
+        "backend": backend,
+        "parse_method": parse_method,
+        "lang": lang,
+        "formula_enable": formula_enable,
+        "table_enable": table_enable,
+        "char_count": len(text),
+        "supplemental_evidence": supplemental_evidence,
+    }
+
+
+def main():
+    protocol_out = sys.stdout
+
+    if "__file__" in globals():
+        # 单独保留协议描述符，避免本地库写入 fd 1 时污染响应。
+        _protocol_fd = os.dup(sys.stdout.fileno())
+        protocol_out = os.fdopen(_protocol_fd, "w", buffering=1, encoding="utf-8")
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        sys.stdout = sys.stderr
+
+    capture_supplemental = globals().get("capture_supplemental")
+    if capture_supplemental is None:
+        # 隔离解释器不搜索脚本目录。按受信任的同目录路径加载辅助逻辑。
+        _program_directory = Path(__file__).resolve().parent
+        runpy.run_path(str(_program_directory / "mineru_logging.py"))
+        capture_supplemental = runpy.run_path(
+            str(_program_directory / "mineru_capture.py")
+        )["capture_supplemental"]
+
+    def emit(payload):
+        protocol_out.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        protocol_out.flush()
+
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            import torch
+            import torchvision
+            from mineru.cli.common import do_parse, read_fn
+            from mineru.backend.pipeline.pipeline_analyze import doc_analyze_streaming
+        emit({
+            "status": "READY",
+            "provider_kind": "mineru_worker",
+            "package": "mineru",
+            "package_version": package_version("mineru"),
+            "sys_executable": sys.executable,
+            "sys_prefix": sys.prefix,
         })
     except Exception as e:
         emit({
-            "status": "FAILED",
+            "status": "INIT_FAILED",
             "error": f"{type(e).__name__}: {e}",
             "traceback": traceback.format_exc(),
         })
+        raise
+
+    for raw_line in sys.stdin:
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            cmd = json.loads(raw_line)
+            op = str(cmd.get("op") or "")
+            if op == "ping":
+                emit({
+                    "status": "PONG",
+                    "nonce": cmd.get("nonce"),
+                    "sys_executable": sys.executable,
+                    "sys_prefix": sys.prefix,
+                })
+                continue
+            if op == "close":
+                emit({"status": "BYE"})
+                break
+            if op != "parse":
+                emit({"status": "BAD_COMMAND", "op": op})
+                continue
+
+            emit(parse_request(cmd, capture_supplemental))
+        except Exception as e:
+            emit({
+                "status": "FAILED",
+                "error": f"{type(e).__name__}: {e}",
+                "traceback": traceback.format_exc(),
+            })
+
+
+# WORKER_CODE can also be executed in a fresh namespace without __name__.
+if globals().get("__name__", "__main__") == "__main__":
+    main()

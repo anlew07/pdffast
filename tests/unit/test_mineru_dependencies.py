@@ -2,11 +2,30 @@
 import builtins
 import io
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 
-from pdffast.providers.mineru import MinerUProvider, WORKER_CODE
+from pdffast.providers.mineru import MinerUProvider, WORKER_CODE, WORKER_PROGRAM
+
+
+def test_spawn_child_can_run_work_without_starting_mineru_protocol():
+    # spawn re-imports the file-backed Worker's main module before running a render job.
+    script = """
+import __main__, multiprocessing, sys
+from concurrent.futures import ProcessPoolExecutor
+__main__.__file__ = sys.argv[1]
+with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
+    pool.submit(print, "child ready", flush=True).result(timeout=10)
+"""
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-S", "-c", script, str(WORKER_PROGRAM)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+    )
+    assert child.returncode == 0, child.stderr
+    assert child.stdout == "child ready\n"
 
 
 @pytest.mark.parametrize('boundary', ['preflight', 'worker'])
