@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import json
 import os
 import socket
@@ -174,6 +175,23 @@ def test_direct_timeout_cleans_provider_before_reporting(run):
     assert outcome["reason"] == "TIMEOUT"
     assert outcome["cleanup_complete"] is True
     assert control(state, "status", run_id) == outcome
+
+
+
+def test_group_cleanup_waits_for_definite_absence(monkeypatch):
+    from pdffast.direct_process_scope import group_empty
+
+    responses = iter((PermissionError(errno.EPERM, "probe denied"), ProcessLookupError()))
+    group = 123
+
+    def probe(pgid, signum):
+        assert (pgid, signum) == (group, 0)
+        raise next(responses)
+
+    monkeypatch.setattr(os, "killpg", probe)
+
+    assert group_empty(group) is False
+    assert group_empty(group) is True
 
 
 @pytest.mark.parametrize("revoke", [False, True])

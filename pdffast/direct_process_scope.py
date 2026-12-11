@@ -68,6 +68,9 @@ def group_empty(group: int) -> bool:
         os.killpg(group, 0)
     except ProcessLookupError:
         return True
+    except PermissionError:
+        # Darwin can deny a probe while the cancelled process group is being reaped.
+        return False
     return False
 
 
