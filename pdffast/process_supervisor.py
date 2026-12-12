@@ -192,7 +192,7 @@ def _monitor(core, queue, timeout, started, owner_fd, cancelled, job_group=None,
         left = max(0, until - time.monotonic())
         if queue.control(None, 1, min(left, POLL_INTERVAL)):
             exited = True
-            reason = "CORE_EXITED"
+            reason = _stop_reason(until, owner_fd, cancelled) or "CORE_EXITED"
 
     cleanup_started = time.monotonic()
     if not exited:

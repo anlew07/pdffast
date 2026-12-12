@@ -3,6 +3,7 @@ from pdffast.providers.workers import _ProcessIdentity
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +17,31 @@ def test_process_identity_ignores_mutable_command_name() -> None:
     assert original == renamed
     assert original != different_start
     assert original != different_pid
+
+
+@pytest.mark.parametrize("stop", ["TIMEOUT", "CANCELLED", "OWNER_GONE"])
+def test_exit_does_not_override_stop_while_waiting(monkeypatch, stop):
+    from pdffast import process_supervisor as supervisor
+
+    now = 0.0
+    core = SimpleNamespace(pid=101, wait=lambda timeout: 0)
+    monkeypatch.setattr(supervisor.time, "monotonic", lambda: now)
+    monkeypatch.setattr(supervisor, "_members", lambda _: [])
+    monkeypatch.setattr(supervisor, "_send", lambda *_: pytest.fail("exit event already observed"))
+    monkeypatch.setattr(supervisor, "wait_readable", lambda *_: now > 0 and stop == "OWNER_GONE")
+
+    def event(*_):
+        nonlocal now
+        assert now == 0.0  # kqueue only provides one exit event.
+        now = 1.01 if stop == "TIMEOUT" else 0.01
+        return [object()]
+
+    report = supervisor._monitor(
+        core, SimpleNamespace(control=event), 1, 0, 42, lambda: now > 0 and stop == "CANCELLED",
+    )
+    assert report["reason"] == stop
+    assert report["cleanup_complete"] is True
+    assert report["accepted_exit"] is False
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin process supervisor")

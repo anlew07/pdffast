@@ -249,22 +249,24 @@ def _observe(
     *, wait_for_exit: Callable[[float], bool],
 ) -> dict:
     run_id = record["run_id"]
+
+    def cancelled() -> bool:
+        return stopped() or bool(journal.read(run_id).get("cancel_requested"))
+
+    core_exited = reason == "CORE_EXITED"
     while reason is None:
         if group_has_escape(core.pid):
             _record_scope_escape(journal, run_id)
             reason = "SCOPE_ESCAPE"
             break
-        reason = _stop_reason(
-            deadline, owner_fd,
-            lambda: stopped() or bool(journal.read(run_id).get("cancel_requested")),
-        )
+        reason = _stop_reason(deadline, owner_fd, cancelled)
         if reason is None and _guard_exited(guard):
             reason = "GUARD_EXITED"
-        if reason is None and wait_for_exit(POLL_INTERVAL):
-            reason = "CORE_EXITED"
+        if reason is None and wait_for_exit(min(POLL_INTERVAL, max(0, deadline - time.monotonic()))):
+            core_exited = True
+            reason = _stop_reason(deadline, owner_fd, cancelled) or "CORE_EXITED"
 
     # Keep the session leader unreaped until the last possible group signal.
-    core_exited = reason == "CORE_EXITED"
     guard_notified = True
     if not core_exited:
         guard_notified = _send_guard(guard, b"T", core)
@@ -277,8 +279,8 @@ def _observe(
         _record_scope_escape(journal, run_id)
         reason = "SCOPE_ESCAPE"
     guard_pid = record["scope"]["guard_pid"]
-    remnants = any(
-        pgid == core.pid and pid != guard_pid and (pid != core.pid or not core_exited)
+    remnants = not core_exited or any(
+        pgid == core.pid and pid not in (core.pid, guard_pid)
         for pid, _, pgid, _ in rows
     )
     if guard_notified:
@@ -417,6 +419,10 @@ def _run(
             if not reason:
                 record["reason"] = "CORE_START_AUTHORIZED"
                 journal.write(record)
+                # Persisting authorization may outlast the owner or the deadline.
+                reason = _stop_reason(deadline, owner_fd, stopped)
+                if not reason and _guard_exited(guard_write):
+                    reason = "GUARD_EXITED"
             os.write(gate_write, b"0" if reason else b"1")
             pipes.close_fd(gate_write)
 

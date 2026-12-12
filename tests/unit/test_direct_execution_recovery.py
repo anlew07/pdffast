@@ -224,6 +224,108 @@ def test_guard_loss_during_term_keeps_core_pid_until_final_group_cleanup(install
     assert result["core_exit_code"] == -15
 
 
+def test_core_exit_observed_after_deadline_is_interrupted(installation, monkeypatch):
+    _, journal = installation
+    run_id = f"judgeai_{uuid4().hex}"
+    record = journal.record(run_id, "RUNNING", "CORE_START_AUTHORIZED")
+    record["scope"] = {"kind": "process_group", "group": 101, "guard_pid": 102}
+    journal.write(record)
+    core = SimpleNamespace(pid=101, returncode=0, poll=lambda: 0)
+    deadline = 1.01
+    now = 1.0
+    waits = []
+
+    def wait_for_exit(seconds):
+        nonlocal now
+        waits.append(seconds)
+        now = 1.02
+        return True
+
+    monkeypatch.setattr(direct.time, "monotonic", lambda: now)
+    monkeypatch.setattr(direct, "_guard_exited", lambda fd: False)
+    monkeypatch.setattr(direct, "group_has_escape", lambda *_: False)
+    monkeypatch.setattr(direct, "group_rows", lambda: [])
+    monkeypatch.setattr(direct, "group_empty", lambda group: True)
+    monkeypatch.setattr(direct, "_send_guard", lambda *_: True)
+
+    result = direct._observe(
+        journal, record, core, -1, None, deadline, lambda: False, None,
+        wait_for_exit=wait_for_exit,
+    )
+
+    assert result["state"] == "INTERRUPTED"
+    assert result["reason"] == "TIMEOUT"
+    assert result["cleanup_complete"] is True
+    assert waits == [pytest.approx(0.01)]
+
+
+def test_missing_core_from_snapshot_does_not_disarm_guard(installation, monkeypatch):
+    _, journal = installation
+    run_id = f"judgeai_{uuid4().hex}"
+    record = journal.record(run_id, "RUNNING", "CORE_START_AUTHORIZED")
+    record["scope"] = {"kind": "process_group", "group": 101, "guard_pid": 102}
+    journal.write(record)
+    core = SimpleNamespace(pid=101, returncode=None, poll=lambda: core.returncode)
+    commands = []
+
+    def send_guard(fd, command, process):
+        commands.append(command)
+        if command == b"K":
+            process.returncode = -9
+        return True
+
+    monkeypatch.setattr(direct, "group_rows", lambda: [(102, 1, 101, None)])
+    monkeypatch.setattr(direct, "group_empty", lambda group: core.returncode is not None)
+    monkeypatch.setattr(direct, "_send_guard", send_guard)
+    monkeypatch.setattr(direct, "GROUP_KILL_GRACE", 0)
+
+    result = direct._observe(
+        journal, record, core, -1, None, 0, lambda: True, "CANCELLED",
+        wait_for_exit=lambda seconds: False,
+    )
+
+    assert commands == [b"T", b"K"]
+    assert result["state"] == "CANCELLED"
+    assert result["cleanup_complete"] is True
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="real macOS process scopes")
+def test_start_gate_stays_closed_if_deadline_expires_during_authorization(installation, monkeypatch):
+    _, journal = installation
+    run_id = f"judgeai_{uuid4().hex}"
+    clock = time.monotonic
+    write_record = journal.write
+    write_descriptor = os.write
+    offset = 0
+    gate_messages = []
+
+    def write(record):
+        nonlocal offset
+        write_record(record)
+        if record["reason"] == "CORE_START_AUTHORIZED":
+            offset = 10
+
+    def capture_gate(descriptor, data):
+        if data in (b"0", b"1"):
+            gate_messages.append(data)
+        return write_descriptor(descriptor, data)
+
+    monkeypatch.setattr(direct.time, "monotonic", lambda: clock() + offset)
+    monkeypatch.setattr(journal, "write", write)
+    monkeypatch.setattr(direct.os, "write", capture_gate)
+
+    with direct._Pipes() as pipes:
+        owner, _ = pipes.open_pipe()
+        result = direct._run(
+            journal, run_id, journal.root / "core.log", 5, owner,
+            [sys.executable, "-c", "raise SystemExit(0)"], lambda: False, None,
+        )
+
+    assert gate_messages == [b"0"]
+    assert result["reason"] == "TIMEOUT"
+    assert result["cleanup_complete"] is True
+
+
 def test_non_darwin_direct_rejected_before_state_is_created(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(direct.sys, "platform", "unsupported")
     root = tmp_path / "must-not-exist"
