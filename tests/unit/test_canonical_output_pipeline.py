@@ -766,6 +766,84 @@ def test_joined_image_mixed_ocr_deduplicates_only_unambiguous_caption_lines(
     assert audit(native, inputs["quality_gate"], document, manifest, markdown=markdown)["validation"]["pass"]
 
 
+@pytest.mark.parametrize("replacement", [False, True])
+def test_joined_image_keeps_new_text_and_all_formulas(
+    tmp_path, v3_pipeline_inputs, replacement,
+):
+    inputs = v3_pipeline_inputs
+    task, wrapper = _set_inline_context(
+        inputs, "New serial XY-731\n$x^2$", bbox={"x0": 10, "top": 10, "x1": 60, "bottom": 90},
+        hints={"member_region_ids": ["region-1"]},
+    )
+    paragraph = inputs["native_flow"]["records"][0]
+    paragraph["bbox"] = {"x0": 10, "top": 10, "x1": 90, "bottom": 90}
+    if replacement:
+        task["source_bbox"] = paragraph["bbox"]
+    wrapper["selected_canonical"]["formulas"] = {
+        "availability": "AVAILABLE",
+        "items": [{"kind": "inline", "latex": f"x^{n}"} for n in range(2, 11)],
+    }
+    quality = inputs["quality_gate"]
+    quality["pages"][0]["non_text_assessment"]["inline_raster_clusters"] = [{
+        "cluster_id": task["source_id"], "context_mode": "contiguous_pdf_image_strips",
+    }]
+
+    doc = _build_canonical(inputs, tmp_path)
+    markdown, manifest = build_rendered_document(doc)
+
+    expected_mode = "INLINE_CONTEXT_REPLACEMENT" if replacement else "INLINE_CONTEXT_PARTIAL_SUPPLEMENT"
+    assert manifest["inline_overlay_dispositions"][task["task_id"]]["mode"] == expected_mode
+    assert paragraph["text"] in markdown
+    assert "New serial XY-731" in markdown
+    assert all(markdown.count(f"$x^{n}$") == 1 for n in range(2, 11))
+    assert audit(inputs["native_flow"], quality, doc, manifest, markdown=markdown)["status"] == "PASS"
+
+
+def _inline_crop_with_native_table(inputs, table_fields):
+    task, _ = _set_inline_context(inputs, "Local OCR label", hints={"member_region_ids": ["region-1"]})
+    native = inputs["native_flow"]
+    native["records"].append({
+        "record_id": "native-table-1", "record_type": "table_ref", "source_page": 1,
+        "page_flow_order": 3, "section_id": "section-1", "effective_visibility": "visible",
+        "bbox": {"x0": 15, "top": 20, "x1": 70, "bottom": 50}, **table_fields,
+    })
+    native["record_count"] += 1
+    native["sections"][0]["record_ids"].append("native-table-1")
+    return task
+
+
+@pytest.mark.parametrize("status", ["materialized", "materialized_empty", None])
+def test_inline_crop_preserves_recovered_native_table(tmp_path, v3_pipeline_inputs, status):
+    inputs = v3_pipeline_inputs
+    fields = {} if status is None else {"materialization_status": status}
+    has_rows = status != "materialized_empty"
+    if has_rows:
+        fields["table_rows"] = [["Metric", "Value"], ["Alpha", "12345"]]
+    _inline_crop_with_native_table(inputs, fields)
+
+    doc = _build_canonical(inputs, tmp_path)
+    assert "native-table-1" in doc["fallback_overlays"]["inline_contexts"][0]["fully_contained_native_record_ids"]
+    markdown, manifest = build_rendered_document(doc)
+
+    assert "Local OCR label" in markdown
+    assert ("Alpha | 12345" in markdown) is has_rows
+    expected = "RENDERED_NATIVE_TABLE" if has_rows else "SUPPRESSED_BY_INLINE_CONTEXT_REPLACEMENT"
+    assert manifest["record_dispositions"]["native-table-1"]["disposition"] == expected
+    assert audit(inputs["native_flow"], inputs["quality_gate"], doc, manifest, markdown=markdown)["status"] == "PASS"
+
+
+def test_inline_audit_rejects_recovered_native_table_suppression(tmp_path, v3_pipeline_inputs):
+    inputs = v3_pipeline_inputs
+    _inline_crop_with_native_table(inputs, {
+        "materialization_status": "materialized", "table_rows": [["Metric", "Value"], ["Alpha", "12345"]],
+    })
+    doc = _build_canonical(inputs, tmp_path)
+    markdown, manifest = build_rendered_document(doc)
+    manifest["record_dispositions"]["native-table-1"]["disposition"] = "SUPPRESSED_BY_INLINE_CONTEXT_REPLACEMENT"
+
+    assert audit(inputs["native_flow"], inputs["quality_gate"], doc, manifest, markdown=markdown)["status"] == "FAIL"
+
+
 def test_joined_image_text_matching_a_partly_visible_caption_still_renders(tmp_path, v3_pipeline_inputs):
     inputs = v3_pipeline_inputs
     caption = inputs["native_flow"]["records"][0]

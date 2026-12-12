@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from typing import Any
 
 from pdffast.canonical.records import finite_bbox, record_bbox_on_page, record_is_contained_on_page, record_pages
+from pdffast.providers.normalizers.markdown import extract_formulas
 
 from .markdown import (
     clean_markdown_text,
@@ -13,6 +14,7 @@ from .markdown import (
     nonempty_text_channel,
     raw_or_content,
     record_page,
+    table_content,
 )
 from .spatial import (
     _MACHINE_CODE_SUPPRESSION_MARKER,
@@ -66,6 +68,15 @@ def _strip_native_caption_lines(overlay: dict[str, Any], records: list[dict[str,
     return ("\n".join(retained).strip(), matched_ids) if matched_ids else None
 
 
+def is_recovered_native_table(record: dict[str, Any]) -> bool:
+    if (record.get("record_type") != "table_ref"
+            or str(record.get("effective_visibility") or "").startswith("suppressed_")):
+        return False
+    status = record.get("materialization_status")
+    # 旧产物未记录物化状态时，沿用原生表格渲染的内容判定。
+    return status == "materialized" or (status is None and bool(table_content(record)))
+
+
 def build_inline_plan(doc: dict[str, Any], order_index: dict[str, int], records_by_id: dict[str, dict[str, Any]]) -> dict[str, Any]:
     inline_overlays = list((doc.get("fallback_overlays") or {}).get("inline_contexts") or [])
     replacements_by_anchor: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -102,6 +113,8 @@ def build_inline_plan(doc: dict[str, Any], order_index: dict[str, int], records_
                 mode = (record.get("stage10_resolution") or {}).get("mode")
                 if mode in {MODE_REGION_TEXT, MODE_REGION_IMAGE_CONFIRMED, MODE_REGION_UNRESOLVED}:
                     # 完全落入裁图的独立区域任务仍需在自己的锚点输出。
+                    protected_native_ids.add(rid)
+                if is_recovered_native_table(record):
                     protected_native_ids.add(rid)
             elif page in pages:
                 # 旧产物的完全覆盖标记仍需与物理页片段和裁剪框核对。
@@ -187,10 +200,35 @@ def build_inline_plan(doc: dict[str, Any], order_index: dict[str, int], records_
     }
 
 
+def _inline_formulas(content: dict[str, Any] | None) -> dict[str, Any]:
+    formulas = (content or {}).get("formulas") if isinstance(content, dict) else None
+    if not isinstance(formulas, dict) or formulas.get("availability") != "AVAILABLE":
+        return {}
+    by_latex = {}
+    for item in formulas.get("items") or []:
+        if isinstance(item, dict) and (latex := str(item.get("latex") or "").strip()):
+            by_latex.setdefault(latex, item.get("kind"))
+    return by_latex
+
+
+def _with_strip_formulas(raw: str, formulas: dict[str, Any]) -> str:
+    if not formulas:
+        return raw
+    present = {item["latex"] for item in extract_formulas(raw)}
+    missing = [
+        f"$$\n{latex}\n$$" if kind == "block" else f"${latex}$"
+        for latex, kind in formulas.items() if latex not in present
+    ]
+    return "\n\n".join([raw, *missing])
+
+
 def render_inline_replacement(overlay: dict[str, Any], text: str | None = None) -> str:
-    raw = clean_markdown_text(raw_or_content(overlay.get("fallback_content")) if text is None else text)
+    content = overlay.get("fallback_content")
+    raw = clean_markdown_text(raw_or_content(content) if text is None else text)
     if not raw:
         return ""
+    if overlay.get("context_mode") == "contiguous_pdf_image_strips":
+        raw = _with_strip_formulas(raw, _inline_formulas(content))
     tid = str(overlay.get("task_id") or "")
     page = overlay.get("page_number")
     return (
@@ -209,21 +247,12 @@ def render_inline_partial_supplement(overlay: dict[str, Any], text: str | None =
     tid = str(overlay.get("task_id") or "")
     page = overlay.get("page_number")
 
-    # 部分重叠时保留原生文本。若服务商直接输出了公式，
-    # 仅展示这些符号或公式，避免重复原生句子的上下文。
-    formulas_obj = (content or {}).get("formulas") if isinstance(content, dict) else None
-    formulas = []
-    if isinstance(formulas_obj, dict) and str(formulas_obj.get("availability") or "") == "AVAILABLE":
-        seen = set()
-        for item in formulas_obj.get("items") or []:
-            if not isinstance(item, dict):
-                continue
-            latex = str(item.get("latex") or "").strip()
-            if latex and latex not in seen:
-                seen.add(latex)
-                formulas.append(latex)
-    if formulas:
-        rendered_formula = "；".join(f"${x}$" for x in formulas[:8])
+    formulas = _inline_formulas(content)
+    if overlay.get("context_mode") == "contiguous_pdf_image_strips":
+        raw = _with_strip_formulas(raw, formulas)
+    elif formulas:
+        # 普通部分重叠保留原生文本，只补充公式以避免重复上下文。
+        rendered_formula = "；".join(f"${latex}$" for latex in list(formulas)[:8])
         return (
             f"<!-- inline-context-supplement: {tid}; page: {page} -->\n"
             f"【局部公式/符号识别补充开始｜第{page}页】\n"

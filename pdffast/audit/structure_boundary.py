@@ -8,7 +8,7 @@ from typing import Any
 
 from pdffast.canonical.builder import canonical_digest
 from pdffast.canonical.records import record_is_contained_on_page, record_pages
-from pdffast.render.fallback import MODE_REGION_IMAGE_CONFIRMED, PRESERVE_CONFIRMED_IMAGE
+from pdffast.render.fallback import MODE_REGION_IMAGE_CONFIRMED, PRESERVE_CONFIRMED_IMAGE, is_recovered_native_table
 from pdffast.render.llm_ready import build_rendered_document
 
 from .document_units import audit_document_units
@@ -428,6 +428,11 @@ def audit(native: dict[str, Any], qg: dict[str, Any], canonical: dict[str, Any],
     partial_wrongly_suppressed = sorted(inline_partial_ids & inline_suppressed_ids)
     if partial_wrongly_suppressed:
         errors.append(f"INLINE renderer suppressed partial-overlap native records: {partial_wrongly_suppressed[:8]}")
+    suppressed_native_tables = sorted(
+        rid for rid in inline_suppressed_ids if is_recovered_native_table(native_by_id.get(rid) or {})
+    )
+    if suppressed_native_tables:
+        errors.append(f"内联替换隐藏了已恢复的原生表格：{suppressed_native_tables[:8]}")
     if inline_overlay_issues:
         errors.append(f"INLINE locality issues: {len(inline_overlay_issues)}")
 
@@ -623,6 +628,7 @@ def audit(native: dict[str, Any], qg: dict[str, Any], canonical: dict[str, Any],
             "region_accounting_closes_anchored_plus_detached": len(region_records) + len(detached_region_overlays) == len(region_overlays),
             "inline_suppression_subset_of_fully_contained": inline_suppressed_ids.issubset(inline_full_ids),
             "inline_partial_overlap_not_suppressed": not partial_wrongly_suppressed,
+            "inline_recovered_native_tables_not_suppressed": not suppressed_native_tables,
             "inline_targets_page_local_and_overlap_backed": not inline_overlay_issues,
             "page_ocr_fallback_pages_exactly_match_ocr_required": page_ocr_set_exact,
             "page_ocr_fallback_sources_are_page_local": not bad_ocr_cross_page_records,

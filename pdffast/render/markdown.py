@@ -116,7 +116,7 @@ def render_document_unit_boundary(unit: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def render_table(record: dict[str, Any]) -> str:
+def table_content(record: dict[str, Any]) -> str:
     display = str(record.get("table_display_text") or "").strip()
     if not display:
         display = str(record.get("table_text") or "").strip()
@@ -130,7 +130,11 @@ def render_table(record: dict[str, Any]) -> str:
                     if vals:
                         out.append(" | ".join(vals))
             display = "\n".join(out)
-    display = clean_markdown_text(display)
+    return clean_markdown_text(display)
+
+
+def render_table(record: dict[str, Any]) -> str:
+    display = table_content(record)
     if not display:
         return "【表格内容未能结构化输出】"
     return f"【表格】\n{display}"
