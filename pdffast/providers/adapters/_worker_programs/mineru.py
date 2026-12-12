@@ -51,7 +51,8 @@ def scan_outputs(root, stem):
 
     exact = [path for path in markdown_candidates if path.name == f"{stem}.md"]
     pool = exact or markdown_candidates
-    markdown_path = max(pool, key=lambda path: path.stat().st_size) if pool else None
+    # 等长文件按路径排序，使正文选择不依赖文件系统遍历顺序。
+    markdown_path = min(pool, key=lambda path: (-path.stat().st_size, path), default=None)
 
     refs = [str(markdown_path)] if markdown_path is not None else []
     for suffix in suffix_order:

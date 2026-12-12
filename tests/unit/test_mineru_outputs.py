@@ -76,6 +76,17 @@ def test_single_scan_uses_largest_markdown_when_no_exact_name(tmp_path, monkeypa
     assert walks == [root]
 
 
+@pytest.mark.parametrize("stem", ["paper", "no-exact-match"])
+def test_equal_size_markdown_selection_is_stable(tmp_path, monkeypatch, stem):
+    first = _write(tmp_path / "a" / "paper.md", "first")
+    last = _write(tmp_path / "z" / "paper.md", "other")
+    for order in ((last, first), (first, last)):
+        monkeypatch.setattr(os, "walk", lambda _: [(p.parent, [], [p.name]) for p in order])
+        markdown, refs, _ = WORKER["scan_outputs"](tmp_path, stem)
+        assert markdown == first
+        assert refs == [str(first)]
+
+
 def test_single_scan_reports_files_for_missing_markdown_diagnostic(tmp_path, monkeypatch):
     root = tmp_path / "mineru_output"
     ref = _write(root / "nested" / "paper_middle.json", "{}")
