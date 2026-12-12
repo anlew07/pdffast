@@ -19,26 +19,46 @@ def package_version(name):
     except Exception as e:
         return f"unavailable:{type(e).__name__}:{e}"
 
-def find_best_markdown(root, stem):
-    root = Path(root)
-    candidates = [p for p in root.rglob("*.md") if p.is_file()]
-    exact = [p for p in candidates if p.name == f"{stem}.md"]
-    pool = exact or candidates
-    if not pool:
-        return None
-    return max(pool, key=lambda p: p.stat().st_size if p.exists() else -1)
 
-def collect_refs(root, md_path):
+def scan_outputs(root, stem):
+    """一次遍历选出 Markdown、引用文件和失败诊断所需的文件名。"""
     root = Path(root)
-    refs = []
-    if md_path is not None and Path(md_path).exists():
-        refs.append(str(Path(md_path)))
     suffix_order = ("_content_list_v2.json", "_content_list.json", "_middle.json")
+    output_suffixes = (".md", *suffix_order)
+    markdown_candidates = []
+    ref_candidates = {suffix: None for suffix in suffix_order}
+    files = []
+
+    for directory, _dirnames, filenames in os.walk(root):
+        directory_path = Path(directory)
+        for name in filenames:
+            if len(files) >= 80 and not name.endswith(output_suffixes):
+                continue
+            path = directory_path / name
+            if len(files) < 80:
+                files.append(str(path.relative_to(root)))
+            if not name.endswith(output_suffixes) or not path.is_file():
+                continue
+            if name.endswith(".md"):
+                markdown_candidates.append(path)
+                continue
+            for suffix in suffix_order:
+                if name.endswith(suffix):
+                    current = ref_candidates[suffix]
+                    if current is None or path < current:
+                        ref_candidates[suffix] = path
+                    break
+
+    exact = [path for path in markdown_candidates if path.name == f"{stem}.md"]
+    pool = exact or markdown_candidates
+    markdown_path = max(pool, key=lambda path: path.stat().st_size) if pool else None
+
+    refs = [str(markdown_path)] if markdown_path is not None else []
     for suffix in suffix_order:
-        matches = sorted(p for p in root.rglob(f"*{suffix}") if p.is_file())
-        if matches:
-            refs.append(str(matches[0]))
-    return refs
+        match = ref_candidates[suffix]
+        if match is not None:
+            refs.append(str(match))
+    return markdown_path, refs, files
 
 
 def parse_request(cmd, capture_supplemental):
@@ -87,13 +107,11 @@ def parse_request(cmd, capture_supplemental):
         with capture_supplemental(mineru_common, cmd.get("physical_page"), cmd.get("task_id")) as supplemental_evidence:
             do_parse(**kwargs)
 
-    md_path = find_best_markdown(output_root, stem)
+    md_path, refs, files = scan_outputs(output_root, stem)
     if md_path is None:
-        files = [str(p.relative_to(output_root)) for p in output_root.rglob("*") if p.is_file()]
         raise FileNotFoundError(
-            "MinerU 未生成 Markdown；output files=" + json.dumps(files[:80], ensure_ascii=False)
+            "MinerU 未生成 Markdown；output files=" + json.dumps(files, ensure_ascii=False)
         )
-    refs = collect_refs(output_root, md_path)
     text = md_path.read_text(encoding="utf-8", errors="replace")
     return {
         "status": "SUCCESS",
