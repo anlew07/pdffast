@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from uuid import uuid4
 
 import pytest
 
@@ -384,9 +385,27 @@ finally:
     assert topology["worker_sid"] == topology["core_sid"]
 
 
+@pytest.fixture
+def isolated_controller(tmp_path, monkeypatch):
+    # A real deployment may already own the default plist AND launchd label.
+    # Isolate both the in-process health checks and the CLI child processes.
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    monkeypatch.setattr(recovery, "CONTROLLER_LABEL", f"local.pdffast.test.reconcile.{uuid4().hex}")
+
+
 def _control(action, *args):
+    command = [sys.executable, "-B", "-m", "pdffast.deployment_recovery"]
+    if action in {"install-controller", "uninstall-controller", "health"}:
+        label = recovery.CONTROLLER_LABEL
+        assert label.startswith("local.pdffast.test.reconcile.")
+        command = [
+            sys.executable, "-B", "-c",
+            "import sys; from pdffast import deployment_recovery as recovery; "
+            "recovery.CONTROLLER_LABEL = sys.argv.pop(1); raise SystemExit(recovery.main())",
+            label,
+        ]
     result = subprocess.run(
-        [sys.executable, "-B", "-m", "pdffast.deployment_recovery", action, *map(str, args)],
+        [*command, action, *map(str, args)],
         capture_output=True, text=True, check=False, timeout=25,
     )
     assert result.stdout, result.stderr
@@ -412,6 +431,7 @@ def _uninstall_reconciler(root, domain):
     assert report["state"] == "UNINSTALLED"
 
 
+@pytest.mark.usefixtures("isolated_controller")
 def test_deployment_health_checks_current_gui_and_controller(tmp_path):
     root = tmp_path / "spool"
     root.mkdir(mode=0o700)
@@ -550,6 +570,7 @@ def test_job_cancel_durable_during_manager_outage_and_refuses_foreign_scope(spoo
     assert confirmed["receipt"]["verification"] == "NEVER_SUBMITTED"
 
 
+@pytest.mark.usefixtures("isolated_controller")
 def test_health_reports_canary_code_identity_mismatch(tmp_path, monkeypatch):
     root = tmp_path / "spool"
     root.mkdir(mode=0o700)
@@ -567,6 +588,7 @@ def test_health_reports_canary_code_identity_mismatch(tmp_path, monkeypatch):
         _uninstall_reconciler(root, domain)
 
 
+@pytest.mark.usefixtures("isolated_controller")
 def test_health_checks_controller_again_after_live_probe(tmp_path, monkeypatch):
     root = tmp_path / "spool"
     root.mkdir(mode=0o700)

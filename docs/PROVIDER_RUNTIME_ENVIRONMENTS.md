@@ -39,6 +39,19 @@ uv sync --locked --extra dev --extra service
 uv sync --locked --extra dev --extra service --extra runtime-main
 ```
 
+开发和 OCR 共用 `.venv` 时，后续同步也要保留 `--extra runtime-main`，以免移除 RapidOCR 和 PaddleOCR。
+需要同时运行数据准备测试时，按[评测指南](PROVIDER_BENCHMARK_ZH.md)补装 PyMuPDF。
+已有环境可以用以下命令增量补齐依赖，并检查各 Provider 的实际可用状态。
+
+```bash
+uv sync --locked --inexact --extra dev --extra service --extra runtime-main
+uv pip install --python .venv/bin/python pymupdf
+uv pip check --python .venv/bin/python
+.venv/bin/python -m pytest -q -m provider
+```
+
+查看测试摘要中的 `SKIPPED` 原因。依赖预检通过后，还需要用真实 PDF 验证模型推理和结果产物。
+
 隔离 Worker：
 
 ```bash
@@ -68,7 +81,9 @@ Indra 和 MinerU 还声明 `model_asset_manifest`。在批准的模型版本安�
 ```
 
 脚本只读取本地模型和配置，不下载、不修改模型文件；它为 Indra / MinerU 生成 SHA-256
-及文件身份清单。清单含本机文件身份，属于目标机器的部署产物。换机器、替换模型或重建运行时后，在目标 checkout 重新冻结。
+及文件身份清单。Git 会忽略 `runtimes/indra/model_assets_manifest.json` 和
+`runtimes/mineru/model_assets_manifest.json`，因为它们包含本机文件身份。
+换机器、替换模型或重建运行时后，在目标 checkout 重新冻结。
 
 发布前应使用正式 Profile 做完整预检，确认 Profile、Provider 配置、模型资产清单、解释器
 和运行环境身份一致。预检失败必须阻止正式解析。JudgeAI 的调用与校验流程见 [Embedded 接入合同](integration/JUDGEAI_EMBEDDED_EXECUTION_CONTRACT_V1.md)。
