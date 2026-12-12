@@ -31,5 +31,6 @@ Cancellation of a missing same-owner run writes a durable tombstone, so a delaye
 ## Platform boundary
 
 - macOS uses a dedicated session and process group. An in-group guard stops its own group when the supervisor disappears. Recovery only observes the recorded group after supervisor loss. It sends no signal to an unanchored numeric process group. Provider processes must remain in the group. An observed escape makes the cleanup unconfirmed.
+- The supervisor checks the guard pipe before authorizing Core and while Core runs. If the guard disappears, the supervisor can stop the group while it still holds the unreaped session leader. A lost guard can interrupt a run with reason `GUARD_EXITED`. Cleanup still requires proof that the group is empty. A child observed outside the group, including during shutdown, leaves the run `PENDING` with reason `SCOPE_ESCAPE`.
 
 The macOS tests use synthetic short-lived providers.

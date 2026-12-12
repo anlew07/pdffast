@@ -34,15 +34,22 @@ def run(tmp_path):
 
 
 @contextlib.contextmanager
-def supervise(run, code, *, timeout=5, start_socket=None):
+def supervise(run, code, *, timeout=5, start_socket=None, ignore_sigchld=False):
     state, run_id = run
     reader, writer = os.pipe()
     gate_options = [] if start_socket is None else ["--start-fd", str(start_socket.fileno())]
     gate_fds = () if start_socket is None else (start_socket.fileno(),)
+    launcher = []
+    if ignore_sigchld:
+        launcher = [
+            sys.executable, "-c",
+            "import os, signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN); "
+            "os.execv(sys.argv[1], sys.argv[1:])",
+        ]
     try:
         with subprocess.Popen(
             [
-                *command(state, "run", run_id),
+                *launcher, *command(state, "run", run_id),
                 "--timeout", str(timeout), "--log-path", str(state / f"{run_id}.log"),
                 "--owner-fd", str(reader), *gate_options, "--", sys.executable, "-B", "-c", code,
             ],
@@ -89,15 +96,17 @@ def until(observe, predicate):
     pytest.fail(f"Condition unmet; last observation was {observed!r}")
 
 
-def test_direct_run_preserves_partial_exit_and_verifiable_status(run):
+@pytest.mark.parametrize("ignore_sigchld", [False, True])
+def test_direct_run_preserves_partial_exit_and_verifiable_status(run, ignore_sigchld):
     state, run_id = run
     capability = control(state, "capabilities")
     assert capability["state"] == "PASS"
     code = (
-        f"import os; assert os.environ['PDFFAST_DIRECT_RUN_ID'] == {run_id!r}; "
+        f"import os, signal; assert os.environ['PDFFAST_DIRECT_RUN_ID'] == {run_id!r}; "
+        "assert signal.getsignal(signal.SIGCHLD) != signal.SIG_IGN; "
         "print('result'); raise SystemExit(4)"
     )
-    with supervise(run, code) as (process, _):
+    with supervise(run, code, ignore_sigchld=ignore_sigchld) as (process, _):
         report = received(process)
     assert report["state"] == "COMPLETED"
     assert report["core_exit_code"] == 4

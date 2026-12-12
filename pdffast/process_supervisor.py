@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from pdffast._io import wait_readable
 from pdffast.providers.runtime.workers import (
     MANAGED_JOB_PGID,
     SUPERVISED_CORE_PID,
@@ -66,6 +67,16 @@ def _send(target: int, sig: signal.Signals, *, group: bool = False) -> None:
         pass
 
 
+def _register_core_exit(queue, pid: int) -> None:
+    """在放行 Core 前注册退出通知，观察退出时不回收进程组首进程。"""
+    queue.control([
+        select.kevent(
+            pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD,
+            fflags=select.KQ_NOTE_EXIT,
+        ),
+    ], 0, 0)
+
+
 @contextlib.contextmanager
 def _job_guard(group: int | None):
     if group is None:
@@ -84,7 +95,7 @@ def _job_guard(group: int | None):
         os.close(reader)
     try:
         with guard.stdout as ready:
-            if not select.select([ready], [], [], 2)[0] or ready.read(1) != b"1":
+            if not wait_readable(ready.fileno(), 2) or ready.read(1) != b"1":
                 raise RuntimeError("job recovery guard failed to arm")
         yield guard, writer
     finally:
@@ -128,12 +139,7 @@ def supervise(
                 not managed_job and os.getsid(core.pid) != core.pid
             ):
                 raise RuntimeError("Core is outside its dedicated run scope")
-            queue.control([
-                select.kevent(
-                    core.pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD,
-                    fflags=select.KQ_NOTE_EXIT,
-                ),
-            ], 0, 0)
+            _register_core_exit(queue, core.pid)
             with core_start_lock():
                 reason = _stop_reason(started + timeout, owner_fd, cancelled)
                 os.write(write_gate, b"0" if reason else b"1")
@@ -170,7 +176,7 @@ def supervise(
 def _stop_reason(deadline, owner_fd, cancelled):
     if cancelled():
         return "CANCELLED"
-    if owner_fd is not None and select.select([owner_fd], [], [], 0)[0]:
+    if owner_fd is not None and wait_readable(owner_fd, 0):
         return "OWNER_GONE"
     return "TIMEOUT" if time.monotonic() >= deadline else None
 

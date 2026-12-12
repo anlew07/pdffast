@@ -81,15 +81,9 @@ def group_rows():
     return rows
 
 
-def group_has_escape(group: int) -> bool:
-    rows = group_rows()
-    tracked = {pid for pid, _, pgid, _ in rows if pgid == group}
-    previous_size = -1
-    while len(tracked) != previous_size:
-        previous_size = len(tracked)
-        for pid, parent, pgid, _ in rows:
-            if parent in tracked:
-                if pgid != group:
-                    return True
-                tracked.add(pid)
-    return False
+def group_has_escape(group: int, rows=None) -> bool:
+    if rows is None:
+        rows = group_rows()
+    # The first edge that leaves the group always has a parent in the group.
+    members = {pid for pid, _, pgid, _ in rows if pgid == group}
+    return any(pgid != group and parent in members for _, parent, pgid, _ in rows)

@@ -4,7 +4,6 @@ import ctypes
 import json
 import logging
 import os
-import select
 import signal
 import string
 import subprocess
@@ -17,6 +16,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
+from pdffast._io import wait_readable
 from pdffast.runtime import ParseCancelledError, check_parse_cancelled
 
 from ..base import ProviderPreflight, ProviderTask, RawProviderResult, validate_asset_stat_snapshot
@@ -156,8 +156,7 @@ class JsonLineWorker:
         # 独立排空日志管道，避免模型输出阻塞识别或关闭。只保留有界尾部。
         while not self._stderr_stop.is_set():
             try:
-                ready, _, _ = select.select([stream], [], [], 0.05)
-                if not ready:
+                if not wait_readable(stream.fileno(), 0.05):
                     continue
                 chunk = os.read(stream.fileno(), 65536)
             except (OSError, ValueError):
@@ -314,8 +313,7 @@ class JsonLineWorker:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(f"worker response timeout after {timeout_seconds:g}s")
-                ready, _, _ = select.select([process.stdout], [], [], min(remaining, 0.1))
-                if not ready:
+                if not wait_readable(process.stdout.fileno(), min(remaining, 0.1)):
                     # Worker 退出后，后代进程仍可能持有管道。
                     # 直接读取子进程的系统状态，无需等待管道 EOF。
                     if self.locked_runtime and (returncode := process.poll()) is not None:

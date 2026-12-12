@@ -17,9 +17,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
 
+from pdffast._io import wait_readable
 from pdffast.direct_process_scope import (
     GUARDED_BOOTSTRAP,
     boot_identity,
@@ -29,7 +31,9 @@ from pdffast.direct_process_scope import (
     host_identity,
     process_identity,
 )
-from pdffast.process_supervisor import CORE_TERM_GRACE, GROUP_KILL_GRACE, POLL_INTERVAL, _stop_reason
+from pdffast.process_supervisor import (
+    CORE_TERM_GRACE, GROUP_KILL_GRACE, POLL_INTERVAL, _register_core_exit, _stop_reason,
+)
 from pdffast.providers.runtime.workers import MANAGED_JOB_PGID, SUPERVISED_CORE_PID
 
 SCHEMA_VERSION = 1
@@ -203,9 +207,23 @@ def _control(journal: Journal, run_id: str, *, cancel: bool) -> dict:
         return _public(record)
 
 
-def _send_guard(descriptor: int, command: bytes) -> None:
-    with contextlib.suppress(BrokenPipeError):
+def _guard_exited(descriptor: int) -> bool:
+    poller = select.poll()
+    poller.register(descriptor, select.POLLOUT)
+    return any(flags & (select.POLLHUP | select.POLLERR) for _, flags in poller.poll(0))
+
+
+def _send_guard(descriptor: int, command: bytes, core: subprocess.Popen) -> bool:
+    try:
         os.write(descriptor, command)
+        return True
+    except BrokenPipeError:
+        # Only this supervisor waits on its verified session leader. Before
+        # reaping, that PID still anchors the group even if the guard died.
+        if core.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(core.pid, signal.SIGKILL)
+        return False
 
 
 def _finished(core: subprocess.Popen, empty, timeout: float) -> bool:
@@ -218,40 +236,58 @@ def _finished(core: subprocess.Popen, empty, timeout: float) -> bool:
         time.sleep(POLL_INTERVAL)
 
 
+def _record_scope_escape(journal: Journal, run_id: str) -> None:
+    with journal.locked():
+        record = journal.read(run_id)
+        record["scope_escape"] = True
+        journal.write(record)
+
+
 def _observe(
     journal: Journal, record: dict, core: subprocess.Popen,
     guard: int, owner_fd: int, deadline: float, stopped, reason: str | None,
+    *, wait_for_exit: Callable[[float], bool],
 ) -> dict:
     run_id = record["run_id"]
     while reason is None:
         if group_has_escape(core.pid):
-            with journal.locked():
-                record = journal.read(run_id)
-                record["scope_escape"] = True
-                journal.write(record)
+            _record_scope_escape(journal, run_id)
             reason = "SCOPE_ESCAPE"
             break
         reason = _stop_reason(
             deadline, owner_fd,
             lambda: stopped() or bool(journal.read(run_id).get("cancel_requested")),
         )
-        if reason is None and core.poll() is not None:
+        if reason is None and _guard_exited(guard):
+            reason = "GUARD_EXITED"
+        if reason is None and wait_for_exit(POLL_INTERVAL):
             reason = "CORE_EXITED"
-        if reason is None:
-            time.sleep(POLL_INTERVAL)
 
-    if reason != "CORE_EXITED":
-        _send_guard(guard, b"T")
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            core.wait(timeout=CORE_TERM_GRACE)
+    # Keep the session leader unreaped until the last possible group signal.
+    core_exited = reason == "CORE_EXITED"
+    guard_notified = True
+    if not core_exited:
+        guard_notified = _send_guard(guard, b"T", core)
+        core_exited = wait_for_exit(CORE_TERM_GRACE)
     # Keep the guard alive until no live members remain besides itself.
     rows = group_rows()
+    # A provider can create a new process group while handling TERM. Persist
+    # that evidence before the guard removes the remaining parent processes.
+    if reason != "SCOPE_ESCAPE" and group_has_escape(core.pid, rows):
+        _record_scope_escape(journal, run_id)
+        reason = "SCOPE_ESCAPE"
     guard_pid = record["scope"]["guard_pid"]
-    remnants = [pid for pid, _, pgid, _ in rows if pgid == core.pid and pid != guard_pid]
-    _send_guard(guard, b"K" if remnants else b"D")
+    remnants = any(
+        pgid == core.pid and pid != guard_pid and (pid != core.pid or not core_exited)
+        for pid, _, pgid, _ in rows
+    )
+    if guard_notified:
+        guard_notified = _send_guard(guard, b"K" if remnants else b"D", core)
+    if not guard_notified and reason == "CORE_EXITED":
+        reason = "GUARD_EXITED"
     clean = _finished(core, lambda: group_empty(core.pid), GROUP_KILL_GRACE)
     cleanup_evidence = "GROUP_EMPTY"
-    residual_on_exit = reason == "CORE_EXITED" and bool(remnants)
+    residual_on_exit = reason == "CORE_EXITED" and remnants
 
     clean = clean and reason != "SCOPE_ESCAPE"
     if residual_on_exit:
@@ -301,7 +337,7 @@ def _await_start(descriptor: int, deadline: float, owner_fd: int, cancelled) -> 
             reason = _stop_reason(deadline, owner_fd, cancelled)
             if reason:
                 return reason
-            if select.select([descriptor], [], [], POLL_INTERVAL)[0]:
+            if wait_readable(descriptor, POLL_INTERVAL):
                 return None if os.read(descriptor, 2) == b"1" else "START_NOT_AUTHORIZED"
     except (BrokenPipeError, ConnectionResetError):
         return "START_NOT_AUTHORIZED"
@@ -324,7 +360,7 @@ def _run(
         raise RuntimeError("cannot establish direct supervisor identity")
     deadline = time.monotonic() + timeout
 
-    with _Pipes() as pipes:
+    with _Pipes() as pipes, contextlib.closing(select.kqueue()) as queue:
         with journal.locked():
             recorded = journal.read(run_id)
             if recorded is not None:
@@ -352,12 +388,13 @@ def _run(
                 )
             for descriptor in (guard_read, gate_read, ready_write):
                 pipes.close_fd(descriptor)
-            if not select.select([ready_read], [], [], min(3, timeout))[0]:
+            if not wait_readable(ready_read, min(3, timeout)):
                 raise RuntimeError("Core did not establish its start gate")
             guard_pid = int(os.read(ready_read, 32))
             pipes.close_fd(ready_read)
             if guard_pid <= 1 or os.getpgid(guard_pid) != core.pid or os.getsid(core.pid) != core.pid:
                 raise RuntimeError("Core or guard is outside the independent process scope")
+            _register_core_exit(queue, core.pid)
             record["scope"] = {
                 "kind": "process_group", "group": core.pid, "guard_pid": guard_pid,
             }
@@ -375,13 +412,18 @@ def _run(
             reason = reason or _stop_reason(
                 deadline, owner_fd, lambda: stopped() or bool(record.get("cancel_requested")),
             )
+            if not reason and _guard_exited(guard_write):
+                reason = "GUARD_EXITED"
             if not reason:
                 record["reason"] = "CORE_START_AUTHORIZED"
                 journal.write(record)
             os.write(gate_write, b"0" if reason else b"1")
             pipes.close_fd(gate_write)
 
-        return _observe(journal, record, core, guard_write, owner_fd, deadline, stopped, reason)
+        return _observe(
+            journal, record, core, guard_write, owner_fd, deadline, stopped, reason,
+            wait_for_exit=lambda seconds: bool(queue.control(None, 1, seconds)),
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -420,6 +462,9 @@ def main(argv: list[str] | None = None) -> int:
             if options.action == "run":
                 if options.timeout is None or options.log_path is None or options.owner_fd is None:
                     raise ValueError("direct run requires --timeout, --log-path and --owner-fd")
+                # The launcher may ignore SIGCHLD. Own the wait status until
+                # the final group cleanup command, including on guard failure.
+                signal.signal(signal.SIGCHLD, signal.SIG_DFL)
                 signal.signal(signal.SIGTERM, stop)
                 signal.signal(signal.SIGINT, stop)
                 report = _run(
