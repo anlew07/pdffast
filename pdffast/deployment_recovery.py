@@ -156,19 +156,31 @@ def _plan(root: Path, run: str) -> tuple[Path, dict, str]:
     return path, plan, f"{_domain(plan['domain'])}/{PREFIX}{run}"
 
 
-def _inspect(path: Path, target: str, *, deadline: float | None = None) -> str | None:
+def _loaded_plist(
+    plist: Path, target: str, *, timeout: float, mismatch_code: str,
+) -> str | None:
     try:
-        result = (_launch("print", target) if deadline is None
-                  else _launch("print", target, timeout=_time_left(deadline)))
+        result = _launch("print", target, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         raise ControlError("LAUNCHD_UNAVAILABLE") from exc
     if result.returncode and "Could not find service" in result.stderr:
         return None
     if result.returncode:
         raise ControlError("LAUNCHD_UNAVAILABLE", result.stderr.strip())
-    if f"path = {path / 'job.plist'}" not in {line.strip() for line in result.stdout.splitlines()}:
-        raise ControlError("JOB_OWNERSHIP_MISMATCH", "launchd label is not bound to this run's plist")
+    if f"path = {plist}" not in {line.strip() for line in result.stdout.splitlines()}:
+        raise ControlError(mismatch_code, "launchd label is not bound to the expected plist")
     return result.stdout
+
+
+def _inspect(path: Path, target: str, *, deadline: float | None = None) -> str | None:
+    return _loaded_plist(
+        path / "job.plist", target, timeout=15 if deadline is None else _time_left(deadline),
+        mismatch_code="JOB_OWNERSHIP_MISMATCH",
+    )
+
+
+def _controller_loaded(path: Path, target: str) -> bool:
+    return _loaded_plist(path, target, timeout=3, mismatch_code="SWEEP_IDENTITY_MISMATCH") is not None
 
 
 @contextlib.contextmanager
@@ -555,33 +567,21 @@ def install_controller(root: Path, domain: str) -> dict:
             current = plistlib.loads(path.read_bytes())
         except Exception as exc:
             raise ControlError("SWEEP_IDENTITY_MISMATCH", "controller plist is invalid") from exc
-        if current.get("Label") != CONTROLLER_LABEL:
-            raise ControlError("SWEEP_IDENTITY_MISMATCH", "controller plist label is not owned by PDFFast")
         if current != expected:
             raise ControlError("SWEEP_IDENTITY_MISMATCH", "installed controller plist differs from this deployment")
-        loaded = _launch("print", target, timeout=3)
-        if loaded.returncode != 0:
-            _checked(_launch("bootstrap", domain, str(path)))
+        loaded = _controller_loaded(path, target)
     else:
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".pdffast-controller-", delete=False) as stream:
-                temporary = Path(stream.name)
-                stream.write(plistlib.dumps(expected))
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.chmod(temporary, 0o600)
-            os.replace(temporary, path)
-            descriptor = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        if _controller_loaded(path, target):
+            raise ControlError("SWEEP_IDENTITY_MISMATCH", "loaded controller has no local plist")
+        # Publish exclusively so a concurrent installation cannot be overwritten.
+        _write(path, expected, plist=True)
+        loaded = False
+    if not loaded:
         _checked(_launch("bootstrap", domain, str(path)))
+        if not _controller_loaded(path, target):
+            raise ControlError("SWEEP_MISSING", "periodic reconciliation LaunchAgent is not loaded")
 
+    requested_at = time.monotonic()
     _checked(_launch("kickstart", "-k", target))
     deadline = time.monotonic() + 20
     expected_identity = _sweep_identity(root, code_identity())
@@ -590,7 +590,9 @@ def install_controller(root: Path, domain: str) -> dict:
         if heartbeat.is_file():
             try:
                 record = _read(heartbeat)
-                if record.get("status") == "PASS" and record.get("identity") == expected_identity:
+                if (isinstance(record, dict) and record.get("status") == "PASS"
+                        and record.get("identity") == expected_identity
+                        and requested_at <= record.get("monotonic_seconds", -1) <= time.monotonic()):
                     return {
                         "state": "INSTALLED",
                         "label": CONTROLLER_LABEL,
@@ -617,8 +619,7 @@ def uninstall_controller(root: Path, domain: str) -> dict:
     if current != _controller_plist(root):
         raise ControlError("SWEEP_IDENTITY_MISMATCH", "controller plist belongs to another deployment")
     target = f"{domain}/{CONTROLLER_LABEL}"
-    loaded = _launch("print", target, timeout=3)
-    if loaded.returncode == 0:
+    if _controller_loaded(path, target):
         _checked(_launch("bootout", target))
     path.unlink()
     descriptor = os.open(path.parent, os.O_RDONLY)
@@ -640,11 +641,8 @@ def _check_controller_agent(root: Path, domain: str) -> None:
     if installed != _controller_plist(root):
         raise ControlError("SWEEP_IDENTITY_MISMATCH", "periodic reconciliation LaunchAgent differs from this deployment")
     target = f"{_domain(domain)}/{CONTROLLER_LABEL}"
-    state = _launch("print", target, timeout=3)
-    if state.returncode != 0:
+    if not _controller_loaded(path, target):
         raise ControlError("SWEEP_MISSING", "periodic reconciliation LaunchAgent is not loaded")
-    if str(path) not in state.stdout:
-        raise ControlError("SWEEP_IDENTITY_MISMATCH", "loaded reconciliation LaunchAgent points to another plist")
 
 
 def _check_controller(root: Path, code: dict, report: dict, domain: str) -> None:

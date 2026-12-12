@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from uuid import uuid4
 
 import pytest
@@ -91,16 +92,13 @@ class Job:
 def spool(tmp_path):
     path = tmp_path / "spool"
     path.mkdir(mode=0o700)
-    jobs = []
+    with ExitStack() as cleanup:
+        def make(name, mode="A", lease=25, timeout=18):
+            job = Job(path, name, mode, lease=lease, timeout=timeout)
+            cleanup.callback(job.close)
+            return job
 
-    def make(name, mode="A", lease=25, timeout=18):
-        job = Job(path, name, mode, lease=lease, timeout=timeout)
-        jobs.append(job)
-        return job
-
-    yield make
-    for job in jobs:
-        job.close()
+        yield make
 
 
 @pytest.mark.parametrize(("mode", "marker", "sig"), [
@@ -178,11 +176,11 @@ import sys, time
 from pathlib import Path
 from pdffast import deployment_recovery as r
 original = r._launch
-def intercepted(*args):
+def intercepted(*args, **kwargs):
     if args[0] == "bootout":
         Path(sys.argv[3]).touch()
         time.sleep(15)
-    return original(*args)
+    return original(*args, **kwargs)
 r._launch = intercepted
 r.reconcile(Path(sys.argv[1]), sys.argv[2])
 """
@@ -217,7 +215,7 @@ def test_durable_plan_and_stale_pid_are_not_process_authority(spool, monkeypatch
         job.submit()
     original = recovery._launch
 
-    def foreign(*args):
+    def foreign(*args, **_kwargs):
         if args[0] == "print":
             return subprocess.CompletedProcess(args, 0, "path = /foreign/job.plist\n", "")
         pytest.fail("a mismatched job label must never be targeted")
@@ -289,11 +287,11 @@ def test_interrupted_submission_is_not_replayed(spool, monkeypatch):
     job = spool("submission-unknown")
     real = recovery._launch
 
-    def interrupted(*args):
+    def interrupted(*args, **kwargs):
         if args[0] == "bootstrap":
             assert (job.path / "submitted.json").exists()
             raise TimeoutError("ambiguous launchd acknowledgement")
-        return real(*args)
+        return real(*args, **kwargs)
 
     with monkeypatch.context() as context:
         context.setattr(recovery, "_launch", interrupted)
@@ -391,6 +389,14 @@ def isolated_controller(tmp_path, monkeypatch):
     # Isolate both the in-process health checks and the CLI child processes.
     monkeypatch.setenv("HOME", str(tmp_path.resolve()))
     monkeypatch.setattr(recovery, "CONTROLLER_LABEL", f"local.pdffast.test.reconcile.{uuid4().hex}")
+    path = recovery._controller_plist_path()
+    assert path.is_relative_to(tmp_path.resolve())
+    yield
+    # Installation can fail after bootstrap but before returning its receipt.
+    if path.exists():
+        root = tmp_path / "spool"
+        root.chmod(0o700)
+        recovery.uninstall_controller(root, f"gui/{os.getuid()}")
 
 
 def _control(action, *args):
