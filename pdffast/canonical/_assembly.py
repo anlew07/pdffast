@@ -408,6 +408,9 @@ def assemble_document(
                 if (reg.get("region_type") != "image"
                         or hints.get("source_photo_candidate") is not True or not source_identified):
                     raise ValueError(f"选中的图像缺少原始区域证据：{source_id}")
+                bbox = reg.get("bbox")
+                if bbox_area(bbox) <= 0 or not bbox_close(task.get("source_bbox"), bbox, tol=0):
+                    raise ValueError(f"选中的图像裁图坐标与原始区域不一致：{source_id}")
                 common["source_content_preserved"] = True
                 common["render_policy"] = "PRESERVE_CONFIRMED_IMAGE"
                 mode = "REGION_IMAGE_CONFIRMED"

@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from typing import Any
 
 from pdffast.canonical._assembly import map_qg_region_to_native_record
-from pdffast.canonical.records import record_pages
+from pdffast.canonical.records import bbox_area, bbox_close, record_pages
 from pdffast.fallback.predictions import is_image_only_prediction
 from pdffast.render.fallback import (
     MODE_PAGE_FALLBACK,
@@ -26,6 +26,10 @@ def confirmed_image_source_matches(overlay: dict[str, Any], region: dict[str, An
         return False
     content = overlay.get("fallback_content")
     if not isinstance(content, dict) or not isinstance(source, dict):
+        return False
+    bbox = region.get("bbox")
+    if (bbox_area(bbox) <= 0 or not bbox_close(overlay.get("source_bbox"), bbox, tol=0)
+            or not bbox_close(source.get("bbox"), bbox, tol=0)):
         return False
     provider = content.get("provider")
     if not isinstance(provider, dict) or provider.get("name") != overlay.get("selected_provider"):

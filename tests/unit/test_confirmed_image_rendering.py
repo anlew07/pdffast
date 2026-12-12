@@ -6,7 +6,7 @@ from pdffast.render.llm_ready import build_rendered_document
 
 
 @pytest.fixture(params=[False, True], ids=["anchored", "detached"])
-def confirmed_image(request, v3_pipeline_inputs, tmp_path):
+def confirmed_image_inputs(request, v3_pipeline_inputs):
     """从 Stage 10.1 的消费边界验证渲染，同时保留原始 Stage 6/8 证据。"""
     inputs = v3_pipeline_inputs
     native, quality = inputs["native_flow"], inputs["quality_gate"]
@@ -42,13 +42,22 @@ def confirmed_image(request, v3_pipeline_inputs, tmp_path):
             {"provider": last, "accepted": True, "escalation_triggers": []},
         ],
     )
-    doc = build_document(
+    return inputs, request.param
+
+
+def _build_document(inputs, tmp_path):
+    return build_document(
         tmp_path / "native", tmp_path / "quality", tmp_path / "plan", tmp_path / "index",
-        tmp_path / "predictions", native_flow_data=native, quality_data=quality,
+        tmp_path / "predictions", native_flow_data=inputs["native_flow"], quality_data=inputs["quality_gate"],
         plan_data=inputs["capability_plan"], selected_index_data=inputs["selected_index"],
         selected_predictions=inputs["selected_predictions"],
     )
-    return native, quality, doc, request.param
+
+
+@pytest.fixture
+def confirmed_image(confirmed_image_inputs, tmp_path):
+    inputs, detached = confirmed_image_inputs
+    return inputs["native_flow"], inputs["quality_gate"], _build_document(inputs, tmp_path), detached
 
 
 def test_confirmed_image_has_one_source_marker_without_ocr_text(confirmed_image):
@@ -117,3 +126,77 @@ def test_standalone_audit_rechecks_saved_source_and_image_blocks(confirmed_image
         doc["records"][1]["stage10_resolution"]["fallback_content"] = content
     markdown, manifest = build_rendered_document(doc)
     assert audit(native, quality, doc, manifest, markdown=markdown)["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("bbox_field", ["source_bbox", "quality_gate_region"])
+def test_audit_rejects_confirmed_image_with_different_source_bbox(confirmed_image, bbox_field):
+    native, quality, doc, _ = confirmed_image
+    overlay = doc["fallback_overlays"]["region_fallbacks"][0]
+    different_bbox = {**overlay["source_bbox"], "x0": overlay["source_bbox"]["x0"] + 1}
+    if bbox_field == "source_bbox":
+        overlay["source_bbox"] = different_bbox
+    else:
+        overlay[bbox_field]["bbox"] = different_bbox
+
+    markdown, manifest = build_rendered_document(doc)
+    assert audit(native, quality, doc, manifest, markdown=markdown)["status"] == "FAIL"
+
+
+def test_builder_rejects_confirmed_image_from_different_crop(confirmed_image_inputs, tmp_path):
+    inputs, _ = confirmed_image_inputs
+    task = inputs["capability_plan"]["tasks"][0]
+    task["source_bbox"] = {**task["source_bbox"], "x0": task["source_bbox"]["x0"] + 1}
+
+    with pytest.raises(ValueError, match="裁图坐标"):
+        _build_document(inputs, tmp_path)
+
+
+@pytest.mark.parametrize("confirmed_image_inputs", [False], indirect=True, ids=["anchored"])
+@pytest.mark.parametrize(("outcome", "expected"), [
+    ("confirmed", "保留原始图像"),
+    ("text", "独立区域正文"),
+    ("unresolved", "图示内容未解析"),
+])
+def test_inline_crop_preserves_independent_region_outputs(
+    confirmed_image_inputs, tmp_path, outcome, expected,
+):
+    inputs, _ = confirmed_image_inputs
+    selected = inputs["selected_predictions"][0]
+    if outcome != "confirmed":
+        selected.pop("selection_kind")
+    if outcome == "text":
+        selected["selected_canonical"]["text"]["content"] = "独立区域正文"
+    elif outcome == "unresolved":
+        selected.update(
+            terminal_fallback_applied=True, terminal_fallback_action="PRESERVE_SOURCE_REGION_UNRESOLVED",
+            runtime_outcome="TERMINAL_UNRESOLVED", selected_canonical=None, selected_provider=None,
+        )
+    task = inputs["capability_plan"]["tasks"][0]
+    identity = {
+        "task_id": "task-inline", "task_type": "INLINE_CONTEXT_FALLBACK",
+        "page_number": 1, "source_id": "inline-1", "capability_route": "INLINE_CONTEXT_PARSE",
+    }
+    inputs["capability_plan"]["tasks"].append({
+        **identity, "source_bbox": task["source_bbox"],
+    })
+    inputs["selected_predictions"].append({
+        **identity, "ground_truth_used": False, "pipeline_failure": False,
+        "terminal_fallback_applied": False,
+        "selected_provider": "rapidocr_ch_light",
+        "selected_canonical": {"text": {"availability": "AVAILABLE", "content": "NEW 5729"}},
+    })
+    inputs["selected_index"]["items"].append({"task_id": "task-inline"})
+    inputs["selected_index"]["task_count"] = 2
+    native, quality = inputs["native_flow"], inputs["quality_gate"]
+    quality["pages"][0]["non_text_assessment"]["inline_raster_clusters"] = [{
+        "cluster_id": "inline-1", "context_mode": "contiguous_pdf_image_strips",
+    }]
+
+    document = _build_document(inputs, tmp_path)
+    overlay = document["fallback_overlays"]["inline_contexts"][0]
+    assert "native-image-1" in overlay["fully_contained_native_record_ids"]
+    markdown, manifest = build_rendered_document(document)
+
+    assert markdown.count(expected) == 1
+    assert markdown.count("NEW 5729") == 1
+    assert audit(native, quality, document, manifest, markdown=markdown)["status"] == "PASS"

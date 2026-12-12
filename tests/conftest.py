@@ -114,7 +114,7 @@ def v3_pipeline_inputs() -> dict:
 
 @pytest.fixture
 def canonical_content_snapshot():
-    """仅忽略允许更新的回退状态字段，完整比对正文和内容来源。"""
+    """兼容历史摘要和允许更新的回退状态，完整比对正文和内容来源。"""
     from copy import deepcopy
 
     def snapshot(document: dict) -> dict:
@@ -128,6 +128,9 @@ def canonical_content_snapshot():
                 for key in ("attempt_count", "escalated", "runtime_outcome", "source_content_preserved", "merge_note"):
                     overlay.pop(key, None)
         content["summary"].pop("runtime_outcome_counts", None)
+        # 1.0 尚无独立的已确认图像类型。新产物必须显式给出正确的计数。
+        if document.get("schema_version") == "1.0":
+            content["summary"].setdefault("region_confirmed_image_count", 0)
         return content
 
     return snapshot

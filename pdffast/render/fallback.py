@@ -99,6 +99,10 @@ def build_inline_plan(doc: dict[str, Any], order_index: dict[str, int], records_
             pages = record_pages(record)
             if record_is_contained_on_page(record, page, ov.get("source_bbox")):
                 full_ids.append(rid)
+                mode = (record.get("stage10_resolution") or {}).get("mode")
+                if mode in {MODE_REGION_TEXT, MODE_REGION_IMAGE_CONFIRMED, MODE_REGION_UNRESOLVED}:
+                    # 完全落入裁图的独立区域任务仍需在自己的锚点输出。
+                    protected_native_ids.add(rid)
             elif page in pages:
                 # 旧产物的完全覆盖标记仍需与物理页片段和裁剪框核对。
                 partial_ids.add(rid)
