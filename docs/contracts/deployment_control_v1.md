@@ -33,6 +33,8 @@
 
 六项检查位于 `checks`。各项含 `status` 和 `code`。`status` 为 `PASS`、`BLOCKED` 或 `NOT_CHECKED`。仅在六项均通过时报告总体 `PASS`。`controller` 对象给出最近一次扫描的 Unix 时间、按单调时间计算的扫描年龄和 60 秒有效期。最近扫描可以处在运行中或失败状态，此时检查仍为 `BLOCKED`。数据缺失时，时间及年龄可能为 `null`。首次部署必须执行 `install-controller`；它安装当前用户的 `~/Library/LaunchAgents/local.pdffast.v1.reconcile.plist`，设置 `RunAtLoad=true` 和 `StartInterval=20`，并等待首次成功扫描。Health 会验证该 plist 内容、launchd 加载状态和近期 heartbeat；仅手工运行一次 `reconcile-all` 不足以使 Health 通过。维护或卸载时执行 `uninstall-controller`。安装后由 launchd 持续调度，不再依赖外部 cron 或人工轮询。
 
+首次加载由 `RunAtLoad` 启动扫描，重复安装已加载的控制器时才调用 `kickstart`。两种情况都要求扫描在本次请求后开始并成功结束。健康检查仍以最近一次扫描的结束时间计算年龄。安装、卸载和健康检查都会精确核对 launchd 报告的 plist 路径。管理器不可用时保留现有配置，等待恢复后重试。
+
 | 检查 | 可能的 `code` |
 | --- | --- |
 | `state_root` | `STATE_ROOT_INVALID`、`STATE_ROOT_IO_ERROR` |

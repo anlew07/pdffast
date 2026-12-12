@@ -517,6 +517,7 @@ def reconcile_all(root: Path) -> list[dict]:
         failed = any(_sweep_failed(reply) for reply in results)
         _write(heartbeat, {
             **sweep, "status": "FAILED" if failed else "PASS",
+            "started_monotonic_seconds": sweep["monotonic_seconds"],
             "monotonic_seconds": time.monotonic(), "unix_seconds": time.time(),
         }, replace=True)
         return results
@@ -576,13 +577,16 @@ def install_controller(root: Path, domain: str) -> dict:
         # Publish exclusively so a concurrent installation cannot be overwritten.
         _write(path, expected, plist=True)
         loaded = False
-    if not loaded:
+    requested_at = time.monotonic()
+    if loaded:
+        _checked(_launch("kickstart", "-k", target))
+    else:
+        # RunAtLoad starts the first sweep. Restarting it can interrupt that
+        # sweep and leave the next invocation waiting on launchd throttling.
         _checked(_launch("bootstrap", domain, str(path)))
         if not _controller_loaded(path, target):
             raise ControlError("SWEEP_MISSING", "periodic reconciliation LaunchAgent is not loaded")
 
-    requested_at = time.monotonic()
-    _checked(_launch("kickstart", "-k", target))
     deadline = time.monotonic() + 20
     expected_identity = _sweep_identity(root, code_identity())
     while time.monotonic() < deadline:
@@ -592,7 +596,8 @@ def install_controller(root: Path, domain: str) -> dict:
                 record = _read(heartbeat)
                 if (isinstance(record, dict) and record.get("status") == "PASS"
                         and record.get("identity") == expected_identity
-                        and requested_at <= record.get("monotonic_seconds", -1) <= time.monotonic()):
+                        and requested_at <= record.get("started_monotonic_seconds", -1)
+                        <= record.get("monotonic_seconds", -1) <= time.monotonic()):
                     return {
                         "state": "INSTALLED",
                         "label": CONTROLLER_LABEL,

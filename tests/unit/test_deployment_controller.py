@@ -60,10 +60,15 @@ def test_controller_outage_does_not_change_registration(controller, operation, m
     assert path.is_file()
 
 
-def test_install_waits_for_fresh_heartbeat(controller, monkeypatch):
+@pytest.mark.parametrize("finished", [10.0, 100.0])
+def test_install_waits_for_fresh_heartbeat(controller, monkeypatch, finished):
     root, domain, _, _, calls = controller
     heartbeat = root / "reconcile-heartbeat.json"
-    last = {"identity": {"boot_id": "test"}, "status": "PASS", "monotonic_seconds": 10.0}
+    # An earlier invocation can finish just as a new installation is requested.
+    last = {
+        "identity": {"boot_id": "test"}, "status": "PASS",
+        "started_monotonic_seconds": 9.0, "monotonic_seconds": finished,
+    }
     recovery._write(heartbeat, last)
     monkeypatch.setattr(recovery.time, "monotonic", lambda: 100.0)
     waits = []
@@ -71,11 +76,33 @@ def test_install_waits_for_fresh_heartbeat(controller, monkeypatch):
     def publish_new_sweep(_):
         assert not waits
         waits.append(True)
-        recovery._write(heartbeat, {**last, "monotonic_seconds": 100.0}, replace=True)
+        recovery._write(heartbeat, {
+            **last, "started_monotonic_seconds": 100.0, "monotonic_seconds": 100.0,
+        }, replace=True)
 
     monkeypatch.setattr(recovery.time, "sleep", publish_new_sweep)
     assert recovery.install_controller(root, domain)["state"] == "INSTALLED"
     assert waits and calls == ["print", "kickstart"]
+
+
+def test_install_uses_first_run_at_load_sweep_without_restarting_it(controller, monkeypatch):
+    root, domain, path, status, calls = controller
+    path.unlink()
+    status.returncode, status.stderr = 113, "Could not find service"
+    fake_launch = recovery._launch
+
+    def launch(action, *args, **kwargs):
+        if action == "bootstrap":
+            status.returncode, status.stderr = 0, ""
+            assert recovery.reconcile_all(root) == []
+        return fake_launch(action, *args, **kwargs)
+
+    monkeypatch.setattr(recovery, "_launch", launch)
+    monkeypatch.setattr(recovery.time, "sleep", lambda _: pytest.fail("initial sweep already finished"))
+    assert recovery.install_controller(root, domain)["state"] == "INSTALLED"
+    assert calls == ["print", "bootstrap", "print"]
+    heartbeat = recovery._read(root / "reconcile-heartbeat.json")
+    assert heartbeat["started_monotonic_seconds"] <= heartbeat["monotonic_seconds"]
 
 
 def test_confirmed_unloaded_agent_can_be_uninstalled(controller):
