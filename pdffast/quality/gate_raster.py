@@ -178,6 +178,27 @@ def _panel_spans(ratios: list[float]) -> list[tuple[int, int]]:
     return spans
 
 
+def _has_graphic_edges(detail: Any) -> bool:
+    """检查窄笔画、实心数据点和粗线，避免仅靠拼图的明暗分布判断。"""
+    from PIL import ImageChops, ImageFilter
+
+    # 中值滤波可突出窄笔画，但实心数据点和粗线往往保持原样。
+    strokes = ImageChops.difference(detail, detail.filter(ImageFilter.MedianFilter(3)))
+    if strokes.getextrema()[1] >= 96:
+        return True
+    # 比较像素与 3×3 邻域均值。允许零星噪点，排除集中出现的强反差
+    # 和明显以锐利轮廓为主的平滑底图。
+    contrast = ImageChops.difference(detail, detail.filter(ImageFilter.BoxBlur(1)))
+    edges = contrast.histogram()
+    tolerance = max(2, detail.width * detail.height * 0.0005)
+    if sum(edges[48:]) > tolerance or sum(edges[16:]) > max(4, sum(edges[4:]) * 0.25):
+        return True
+    # 黑底上的黑线和白底上的白线对比度较低。只检查接近纯黑或纯白
+    # 的笔画边缘，整块平坦的背景不会触发。
+    ink = detail.point(lambda value: 255 if value <= 2 or value >= 253 else 0)
+    return sum(contrast.histogram(ink)[10:]) > tolerance
+
+
 def _grayscale_grid(
     rgb: Any, gray: Any, projection: Any, row_ratios: list[float], col_ratios: list[float],
 ) -> dict[str, Any] | None:
@@ -186,7 +207,7 @@ def _grayscale_grid(
     if len(rows) < 2 or len(columns) < 2:
         return None
 
-    from PIL import ImageChops, ImageFilter
+    from PIL import ImageChops
 
     red, green, blue = rgb.split()
     if any(ImageChops.difference(channel, green).getextrema()[1] >= 16 for channel in (red, blue)):
@@ -213,8 +234,7 @@ def _grayscale_grid(
             return False
         # 回到较高分辨率检查窄的高反差笔画，避免缩略图抹掉小数字和细线。
         detail = gray.crop(tuple(round(x * scale) for x, scale in zip(box, (sx, sy, sx, sy))))
-        residual = ImageChops.difference(detail, detail.filter(ImageFilter.MedianFilter(3)))
-        return residual.getextrema()[1] < 96
+        return not _has_graphic_edges(detail)
 
     return {
         "rows": len(rows), "columns": len(columns),

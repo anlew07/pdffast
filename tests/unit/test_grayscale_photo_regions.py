@@ -65,6 +65,32 @@ def test_one_data_panel_vetoes_photo_confirmation(kind):
     assert not hints["source_photo_candidate"]
 
 
+@pytest.mark.parametrize("ink", ["white", "black", "#cccccc"])
+@pytest.mark.parametrize("mark", ["scatter", "axes", "value"])
+def test_data_marks_on_a_shaded_background_veto_photo_confirmation(ink, mark):
+    image = _montage()
+    draw = ImageDraw.Draw(image)
+    if mark == "scatter":
+        for x in range(9, 88, 12):
+            y = 38 + x // 3
+            draw.ellipse((x, y, x + 4, y + 4), fill=ink)
+    elif mark == "axes":
+        draw.line([(10, 8), (10, 98), (86, 98)], fill=ink, width=2)
+    else:
+        draw.text((30, 44), "12.8", fill=ink, font=ImageFont.load_default(size=14))
+    action, hints = _decision(image)
+    assert action == FINAL_REGION_ACTION_FALLBACK
+    assert not hints["source_photo_candidate"]
+
+
+def test_black_axes_in_dark_margins_veto_photo_confirmation():
+    image = _montage()
+    ImageDraw.Draw(image).line([(8, 6), (8, 102), (86, 102)], fill="black", width=3)
+    action, hints = _decision(image)
+    assert action == FINAL_REGION_ACTION_FALLBACK
+    assert not hints["source_photo_candidate"]
+
+
 def test_no_photo_confirmation_for_fragments_or_an_undivided_region():
     image = _montage()
     assert not _decision(image, clustered=True)[1]["source_photo_candidate"]
