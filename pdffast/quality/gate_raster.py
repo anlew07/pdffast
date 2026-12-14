@@ -9,6 +9,8 @@ from typing import Any
 from .gate_page import (
     REGION_ACTION_PAGE_OCR,
     REGION_ACTION_PRESERVE,
+    REGION_LARGE,
+    REGION_MEDIUM,
     REGION_SMALL,
     REGION_TINY_FRAGMENT,
     safe_float,
@@ -162,6 +164,64 @@ def _continuous_color_ratio(rgb: Any) -> float:
     return smooth / ((width - 1) * (height - 1))
 
 
+def _panel_spans(ratios: list[float]) -> list[tuple[int, int]]:
+    """用近乎全白的间隔划分子图，保留窄条以便后续否决标注和表格线。"""
+    spans = []
+    start = None
+    for index, ink in enumerate([*ratios, 0.0]):
+        if ink > 0.01:
+            if start is None:
+                start = index
+        elif start is not None:
+            spans.append((start, index))
+            start = None
+    return spans
+
+
+def _grayscale_grid(
+    rgb: Any, gray: Any, projection: Any, row_ratios: list[float], col_ratios: list[float],
+) -> dict[str, Any] | None:
+    """区分深色灰度照片拼图与带坐标、数据点或文字的多格图。"""
+    rows, columns = _panel_spans(row_ratios), _panel_spans(col_ratios)
+    if len(rows) < 2 or len(columns) < 2:
+        return None
+
+    from PIL import ImageChops, ImageFilter
+
+    red, green, blue = rgb.split()
+    if any(ImageChops.difference(channel, green).getextrema()[1] >= 16 for channel in (red, blue)):
+        return None
+
+    sx, sy = gray.width / projection.width, gray.height / projection.height
+
+    def shaded(left: int, right: int, top: int, bottom: int) -> bool:
+        # 去掉白色分隔带的抗锯齿边缘。任一格信息不足，就不能确认整图。
+        if min(right - left, bottom - top) < 32:
+            return False
+        box = (left + 2, top + 2, right - 2, bottom - 2)
+        panel = projection.crop(box)
+        if panel.entropy() < 3.5:
+            return False
+        # 每格都需要双向连续灰度变化，排除平涂、单向渐变和稀疏散点。
+        pixels = panel.tobytes()
+        width = panel.width
+        shaded_pixels = sum(
+            3 <= abs(value - pixels[i - 1]) <= 24 and 3 <= abs(value - pixels[i - width]) <= 24
+            for i, value in enumerate(pixels) if i >= width and i % width
+        )
+        if shaded_pixels < 0.08 * (width - 1) * (panel.height - 1):
+            return False
+        # 回到较高分辨率检查窄的高反差笔画，避免缩略图抹掉小数字和细线。
+        detail = gray.crop(tuple(round(x * scale) for x, scale in zip(box, (sx, sy, sx, sy))))
+        residual = ImageChops.difference(detail, detail.filter(ImageFilter.MedianFilter(3)))
+        return residual.getextrema()[1] < 96
+
+    return {
+        "rows": len(rows), "columns": len(columns),
+        "all_panels_shaded": all(shaded(x0, x1, y0, y1) for y0, y1 in rows for x0, x1 in columns),
+    }
+
+
 def _raster_metrics(ImageFilter: Any, rgb: Any) -> dict[str, Any]:
     """使用轻量图像特征估计栅格区域的信息量。"""
     # 限制参与分析的像素数，保留粗粒度特征。
@@ -277,7 +337,11 @@ def _raster_metrics(ImageFilter: Any, rgb: Any) -> dict[str, Any]:
         and text_score < AUXILIARY_PHOTO_MAX_TEXT_SCORE
         and photo_score + photo_line_penalty >= AUXILIARY_PHOTO_MIN_SCORE
     )
+    grid = None
+    if may_be_photo and dark >= 0.65:
+        grid = _grayscale_grid(work, gray, proj, row_ratios, col_ratios)
     return {
+        **({"grayscale_grid": grid} if grid is not None else {}),
         "gray_mean": round(mean, 4),
         "gray_std": round(gray_std, 4),
         "entropy": round(entropy, 4),
@@ -330,13 +394,21 @@ def _classify_raster_probe(
         and safe_float(metrics.get("continuous_color_ratio")) >= 0.20
         and photo_score + safe_float(metrics.get("photo_line_penalty")) >= AUXILIARY_PHOTO_MIN_SCORE
     )
-    source_photo_candidate = (
+    grid = metrics.get("grayscale_grid")
+    # 拼图仍须走完区域识别链。只有各格均为照片候选、各路均无文字且
+    # 最后一路明确返回图片块时，执行器才可采用原图。
+    grid_photo = (
+        grid is not None and grid.get("all_panels_shaded") is True
+        and not fragment_cluster_member
+        and geometry_classification in {REGION_SMALL, REGION_MEDIUM, REGION_LARGE}
+    )
+    source_photo_candidate = grid_photo or (
         small_color_image and text_score < AUXILIARY_PHOTO_MAX_TEXT_SCORE
         and row_bands == 0 and metrics.get("column_band_count") == 0
     )
     photo_like = photo_score >= AUXILIARY_PHOTO_MIN_SCORE and entropy >= AUXILIARY_PHOTO_MIN_ENTROPY
     clear_auxiliary_photo = (
-        photo_like and text_score < AUXILIARY_PHOTO_MAX_TEXT_SCORE and not small_color_image
+        photo_like and text_score < AUXILIARY_PHOTO_MAX_TEXT_SCORE and not small_color_image and grid is None
     )
 
     hints = {
