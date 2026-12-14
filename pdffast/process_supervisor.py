@@ -17,11 +17,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from pdffast._io import wait_readable
-from pdffast.providers.runtime.workers import (
-    MANAGED_JOB_PGID,
-    SUPERVISED_CORE_PID,
-    JsonLineWorker,
-)
+from pdffast.providers.runtime.workers import SUPERVISED_CORE_PID, JsonLineWorker
 
 BOOTSTRAP = """
 import os, sys
@@ -31,21 +27,7 @@ os.close(fd)
 if ready != b"1":
     sys.exit(125)
 os.environ[sys.argv[2]] = str(os.getpid())
-os.environ.pop(sys.argv[3], None)
-if sys.argv[4]:
-    os.environ[sys.argv[3]] = sys.argv[4]
-os.execvpe(sys.argv[5], sys.argv[5:], os.environ)
-"""
-JOB_GUARD = """
-import os, signal, sys
-fd, group = map(int, sys.argv[1:])
-if os.getpgrp() != group:
-    sys.exit(125)
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-os.write(1, b"1")
-os.close(1)
-if os.read(fd, 1) != b"D":
-    os.killpg(os.getpgrp(), signal.SIGKILL)
+os.execvpe(sys.argv[3], sys.argv[3:], os.environ)
 """
 POLL_INTERVAL = 0.025
 CORE_TERM_GRACE = 2.5
@@ -77,36 +59,9 @@ def _register_core_exit(queue, pid: int) -> None:
     ], 0, 0)
 
 
-@contextlib.contextmanager
-def _job_guard(group: int | None):
-    if group is None:
-        yield None, None
-        return
-    reader, writer = os.pipe()
-    try:
-        guard = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", JOB_GUARD, str(reader), str(group)],
-            pass_fds=(reader,), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        )
-    except BaseException:
-        os.close(writer)
-        raise
-    finally:
-        os.close(reader)
-    try:
-        with guard.stdout as ready:
-            if not wait_readable(ready.fileno(), 2) or ready.read(1) != b"1":
-                raise RuntimeError("job recovery guard failed to arm")
-        yield guard, writer
-    finally:
-        os.close(writer)
-
-
 def supervise(
     command: Sequence[str], *, log_path: Path, timeout: float,
     owner_fd: int | None = None, cancelled: Callable[[], bool] = lambda: False,
-    managed_job: bool = False,
-    core_start_lock: Callable[[], contextlib.AbstractContextManager] = contextlib.nullcontext,
 ) -> dict:
     """在验收前返回 Core 的原始状态及已验证的清理状态。"""
     if sys.platform != "darwin":
@@ -116,33 +71,25 @@ def supervise(
     if owner_fd is not None and not stat.S_ISFIFO(os.fstat(owner_fd).st_mode):
         raise ValueError("owner_fd must be a dedicated lifetime pipe")
 
-    job_group = os.getpid() if managed_job else None
-    if job_group is not None and os.getpgrp() != job_group:
-        raise RuntimeError("managed Supervisor must lead its dedicated job process group")
-
     started = time.monotonic()
     with (
         log_path.open("xb", buffering=0) as log,
         contextlib.closing(select.kqueue()) as queue,
-        _job_guard(job_group) as (guard, lease),
     ):
         read_gate, write_gate = os.pipe()
         core = None
         try:
             core = subprocess.Popen(
                 [sys.executable, "-I", "-B", "-c", BOOTSTRAP, str(read_gate),
-                 SUPERVISED_CORE_PID, MANAGED_JOB_PGID, str(job_group or ""), *command],
+                 SUPERVISED_CORE_PID, *command],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                start_new_session=not managed_job, pass_fds=(read_gate,),
+                start_new_session=True, pass_fds=(read_gate,),
             )
-            if os.getpgid(core.pid) != (job_group or core.pid) or (
-                not managed_job and os.getsid(core.pid) != core.pid
-            ):
+            if os.getpgid(core.pid) != core.pid or os.getsid(core.pid) != core.pid:
                 raise RuntimeError("Core is outside its dedicated run scope")
             _register_core_exit(queue, core.pid)
-            with core_start_lock():
-                reason = _stop_reason(started + timeout, owner_fd, cancelled)
-                os.write(write_gate, b"0" if reason else b"1")
+            reason = _stop_reason(started + timeout, owner_fd, cancelled)
+            os.write(write_gate, b"0" if reason else b"1")
         except BaseException:
             # 启动闸门打开前，bootstrap 不能启动服务商进程。
             if core is not None:
@@ -154,20 +101,9 @@ def supervise(
             os.close(write_gate)
 
         try:
-            def stop_requested() -> bool:
-                return cancelled() or (guard is not None and guard.poll() is not None)
-
-            report = _monitor(
-                core, queue, timeout, started, owner_fd, stop_requested,
-                job_group, guard.pid if guard else None, initial_reason=reason,
-            )
-            if guard is not None and report["cleanup_complete"]:
-                os.write(lease, b"D")
-                if guard.wait(timeout=GROUP_KILL_GRACE) != 0:
-                    raise RuntimeError("job recovery guard failed before disarm")
-            return report
+            return _monitor(core, queue, timeout, started, owner_fd, cancelled, initial_reason=reason)
         except BaseException:
-            if job_group is None and core.returncode is None:
+            if core.returncode is None:
                 _send(core.pid, signal.SIGKILL, group=True)
                 core.wait(timeout=GROUP_KILL_GRACE)
             raise
@@ -181,7 +117,7 @@ def _stop_reason(deadline, owner_fd, cancelled):
     return "TIMEOUT" if time.monotonic() >= deadline else None
 
 
-def _monitor(core, queue, timeout, started, owner_fd, cancelled, job_group=None, guard_pid=None, *, initial_reason=None) -> dict:
+def _monitor(core, queue, timeout, started, owner_fd, cancelled, *, initial_reason=None) -> dict:
     exited = False
     reason = initial_reason
     until = started + timeout
@@ -199,11 +135,9 @@ def _monitor(core, queue, timeout, started, owner_fd, cancelled, job_group=None,
         _send(core.pid, signal.SIGTERM)
         exited = bool(queue.control(None, 1, CORE_TERM_GRACE))
 
-    # 启动任务的进程组由 launchd 管理，本 Supervisor 也属于该组。
-    # 退出时将其余成员交回 launchd，不向自身所在进程组发送信号。
-    remaining = [pid for pid in _members(job_group or core.pid) if pid not in (core.pid, guard_pid)]
+    remaining = _members(core.pid)
     residual_on_core_exit = reason == "CORE_EXITED" and bool(remaining)
-    if job_group is None and (remaining or not exited):
+    if remaining or not exited:
         _send(core.pid, signal.SIGTERM, group=True)
         deadline = time.monotonic() + GROUP_TERM_GRACE
         exited, remaining = _wait_group(core.pid, queue, exited, deadline)

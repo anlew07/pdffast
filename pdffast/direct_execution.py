@@ -1,4 +1,4 @@
-"""macOS control protocol for one PDFFast run, independent of launchd."""
+"""Direct macOS execution and cleanup receipts for one PDFFast run."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from pdffast.direct_process_scope import (
 from pdffast.process_supervisor import (
     CORE_TERM_GRACE, GROUP_KILL_GRACE, POLL_INTERVAL, _register_core_exit, _stop_reason,
 )
-from pdffast.providers.runtime.workers import MANAGED_JOB_PGID, SUPERVISED_CORE_PID
+from pdffast.providers.runtime.workers import SUPERVISED_CORE_PID
 
 SCHEMA_VERSION = 1
 RUN_ID_RE = re.compile(r"judgeai_[a-f0-9]{32}")
@@ -384,7 +384,7 @@ def _run(
                 core = subprocess.Popen(
                     [sys.executable, "-I", "-B", "-c", GUARDED_BOOTSTRAP,
                      str(guard_read), str(ready_write), str(gate_read),
-                     SUPERVISED_CORE_PID, MANAGED_JOB_PGID, "", *command],
+                     SUPERVISED_CORE_PID, *command],
                     pass_fds=(ready_write, gate_read, guard_read), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                     start_new_session=True, env={**os.environ, "PDFFAST_DIRECT_RUN_ID": run_id},
                 )

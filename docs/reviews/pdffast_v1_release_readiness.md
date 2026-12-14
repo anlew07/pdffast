@@ -69,7 +69,7 @@ Core 预检和当次解析共用代码路径与锁定快照。外部预检和解
 | MEDIUM | 候选将严格 BYE/退出码异常扩展到历史无 Profile Worker，可能改变既有调用的关闭语义。 | 已限定在锁定模式。锁定和默认模式均测试了 BYE 后退出 0、7 和 -6，历史模式继续按原语义关闭。 |
 | MEDIUM | Indra、MinerU 的 V1 身份级别为 `DECLARED_AND_PRESENT`。依赖清单标识包名与版本，无法证明同版本二进制、模型字节、驱动或重复发行包的实际选择完全相同。 | 发布环境须固定镜像、只读模型和解释器树，验证发行包来源与唯一性。Indra 可执行已存在的逐文件校验，MinerU 应用获批模型清单。RapidOCR 当次预检校验固定 ONNX 字节。 |
 | MEDIUM | 锁定 manifest 的 PDF SHA 是解析前观测值。解析会在多个阶段打开文件。一次前后都恢复原字节的外部修改可能越过观察。 | 直接调用依赖稳定的输入路径和文件。JudgeAI 和验收工具核对输入观测值，发布时用不可变输入存储。 |
-| MEDIUM | 现有 `fallback-crop-contract.yml`、`indra-contract.yml` 未覆盖全部治理测试。 | 已增加 `.github/workflows/production-governance-v1.yml`，分别运行离线治理单测和 macOS launchd 故障注入；真实 PDF 与真实模型验收仍需在目标部署环境执行。 |
+| MEDIUM | 现有 `fallback-crop-contract.yml`、`indra-contract.yml` 未覆盖全部治理测试。 | 部署前运行离线治理单测和[直启回归](../contracts/direct_execution_v1.md)，真实 PDF 与模型验收仍需在目标环境执行。 |
 | MEDIUM | 历史 MiniCPM 导入断言违反 Core 既有边界，且六个历史结构测试无参考产物。 | 逐项在旧基线复现，详见归因表。发布审批须处理全量零失败门槛。 |
 | LOW | Core 进度日志的 `parse_finished` 可早于最终原子发布或最终环境校验异常。 | 使用最终 manifest、V1 状态及子进程退出码判定可接受结果。 |
 | LOW | 批量验收的控制台日志从 case 子目录移至批次目录。 | 批次索引已经输出新路径。按旧固定路径找日志的调用方应改用索引。 |
@@ -86,7 +86,7 @@ Core 预检和当次解析共用代码路径与锁定快照。外部预检和解
 | PR1 配置闭包 | PASS | Profile、冻结配置、四条路线、注入拒绝、适配器绑定与真实回退通过。 |
 | PR2 预检与配置身份 | PASS（候选） | 同一运行时的普通预检和 `--probe` 在两个新进程中得到相同指纹。三个 Provider 均 READY 且探测为 PASS。两份报告通过 Draft 2020-12 校验。错误 Profile 返回 `CONFIGURATION_FAILED`、退出码 2。Indra 已额外通过逐文件 SHA 校验。 |
 | PR3 解析来源 | PASS（候选） | 五份真实 PDF、两页 Native-only 和三个隔离 Provider 全部退出 0。六份最终来源均通过 Draft 2020-12 和 JudgeAI 强类型验证。重新核对 PDF SHA、run ID、Canonical 页数、Markdown、Audit 及来源身份。 |
-| PR4 原生崩溃 | REPRODUCED / BLOCKED | 合并前 macOS 实测复现 MinerU BYE 后以 SIGABRT 退出。崩溃报告将 `recursive_mutex lock failed` 定位到 ONNX Runtime 的 Events 线程，触发条件尚未确定。临时 Job 回收通过，失败回执拒绝该运行。详见 [Worker 归属复核](pdffast_v1_deployment_recovery.md#2026-11-23-合并前-worker-归属复核)。 |
+| PR4 原生崩溃 | REPRODUCED / BLOCKED | 合并前 macOS 实测复现 MinerU BYE 后以 SIGABRT 退出。崩溃报告将 `recursive_mutex lock failed` 定位到 ONNX Runtime 的 Events 线程，触发条件尚未确定。该运行未通过验收。后续定位见 [MinerU 退出诊断](pdffast_v1_mineru_shutdown.md)。 |
 
 - 最终定向回归 **168 passed、1 skipped**，跳过项缺参考仓库配置。Worker 生命周期文件 **36 passed**，已包含在定向回归中。
 - 最终全量复跑 **615 passed、7 failed、23 skipped**。七项与旧基线逐项一致。 `git diff --check` 通过。
@@ -222,17 +222,10 @@ profile_sha="$(.venv/bin/python -B -c \
 ```
 
 
-## 2026-11-23 两项 P0 最终验收
+## 2026-11-23 MinerU 退出稳定性验收
 
 | 判断 | 结果 | 最终证据 |
 | --- | --- | --- |
 | `MINERU_SHUTDOWN_STABILITY` | PASS | Macintosh MinerU 3.4.5 / ONNX Runtime 1.30.0 的原生遥测回调 SIGABRT 已定位。macOS MinerU 在子进程启动前禁用遥测后，30/30 独立真实推理并自然退出 0。导入后 API 组复现 1/16，默认对照本轮 0/40。见 [MinerU P0-A 验收](pdffast_v1_mineru_shutdown.md)。 |
-| `DEPLOYMENT_HEALTH_CONTRACT` | PASS | 最终公开 CLI 在缺近期扫描时 `BLOCKED`，完成扫描并实测独立 Job 的 SIGKILL 回收后 `PASS`。同时验证身份不匹配、过期与失败扫描。 |
-| `JOB_CANCEL_CONTRACT` | PASS | 最终定向回归的协作、暂停 Supervisor 后重启控制器回收分别为 0.2924 秒和 4.1096 秒。真实 `case_001` 在 MinerU PDF 渲染器存活时执行 CLI cancel，0.200 秒返回 `GROUP_EMPTY`，重复调用回执一致。 |
-| `PDFFAST_CODE_MERGE_READY` | YES | 最终定向回归 149 项通过，其中真实 launchd 部署集 19 项。 |
 
-最终源码通过受管 `case_001`（30 页、19 个规划任务）及 Native-only（2 页、0 个规划任务）。Audit、两份解析 Schema、成功回执和空组均通过。Health 和 PDF 预检的源码身份相同。两份部署控制 Schema 已用实际 JSON 响应验证。`git diff --check` 通过，Ruff 无新增诊断，原 42 项基线诊断保留。
-
-[JudgeAI 部署控制接线](../contracts/deployment_control_v1.md)描述 JSON 格式、退出码、重试语义和五秒预算。代码合并门禁按本机验收关闭。正式发布仍需目标环境、定时扫描配置、获批发布锁及 JudgeAI 端到端验收。macOS 进程组无法覆盖主动脱组的工作。未安装依赖，未提交或修改 JudgeAI。
-
-最终 PDF、CLI 和定向回归证据分别在 `/private/tmp/pdffast-p0-mineru.Yn2QH0Uw/closed-source-pdf`、`closed-source-control`、`real-cancel` 和 `closed-source-targets.log`。
+`case_001`（30 页、19 个规划任务）和 Native-only（2 页、0 个规划任务）均通过 Audit 和两份解析 Schema 校验。证据目录为 `/private/tmp/pdffast-p0-mineru.Yn2QH0Uw/closed-source-pdf`。正式发布仍需核对目标环境、发布锁和 JudgeAI 端到端验收结果。

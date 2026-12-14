@@ -4,7 +4,7 @@
 
 ## 崩溃与退出顺序
 
-原 Job 的 Core PID 24953，MinerU PID 25055。Worker 已推理并回传 `BYE`，随后操作系统报告 SIGABRT。macOS 崩溃报告 `python3.12-2026-11-23-111435.ips` 中，故障线程在 `WorkerThread::threadFunc → HttpClientManager::onHttpResponse → HttpResponseDecoder → LogManagerImpl → DebugEventSource::DispatchEvent → recursive_mutex::lock`。这把故障定位到退出期间的 ORT 原生 1DS 遥测回调。单个崩溃栈不足以确定哪个对象先析构。
+原解析的 Core PID 24953，MinerU PID 25055。Worker 已推理并回传 `BYE`，随后操作系统报告 SIGABRT。macOS 崩溃报告 `python3.12-2026-11-23-111435.ips` 中，故障线程在 `WorkerThread::threadFunc → HttpClientManager::onHttpResponse → HttpResponseDecoder → LogManagerImpl → DebugEventSource::DispatchEvent → recursive_mutex::lock`。这把故障定位到退出期间的 ORT 原生 1DS 遥测回调。单个崩溃栈不足以确定哪个对象先析构。
 
 Worker 的 `close` 命令先回传 `BYE`，随后退出协议循环，让解释器自然结束。MinerU 3.4.5 的 pipeline 缓存按进程持有模型，其中表格分类和识别使用 ORT session。PDF 渲染进程池有自己的 `atexit` 回收，输出线程由 `ThreadPoolExecutor` 上下文收尾。原崩溃栈没有指向上述 Python 清理代码。保持它们原有顺序，Core 继续等待 Worker 的实际退出状态。
 
@@ -34,10 +34,10 @@ ONNX Runtime #24579 和 #25038 说明更早版本也有 macOS 退出互斥锁故
 | 候选默认路径，连续独立启动 | 30/30 | 30/30 | 0 |
 | ORT-only，默认、启动前开关、导入后 API | 每组 20/20 | 每组 20/20 | 0 |
 
-API-only 第 12 次（PID 33830）推理成功并返回 `BYE`，实际退出为 `-6`，stderr 再次出现 `recursive_mutex lock failed: Invalid argument`。因此导入后调用 API 不能作为本次修复。当前默认组未再触发，先前 launchd 默认为一次明确实测故障。启动前禁用的候选通过 30 次独立端到端试验和本机受管解析。这个结果支持规避已定位的遥测路径，仍不足以估计默认故障率或证明上游析构竞态已消失。
+API-only 第 12 次（PID 33830）推理成功并返回 `BYE`，实际退出为 `-6`，stderr 再次出现 `recursive_mutex lock failed: Invalid argument`。因此导入后调用 API 不能作为本次修复。当前默认组未再触发，先前默认配置下曾实测到一次故障。启动前禁用的候选通过 30 次独立端到端试验和本机解析。这个结果支持规避已定位的遥测路径，仍不足以估计默认故障率或证明上游析构竞态已消失。
 
-受管 `case_001` 完成 30 页、19 个规划任务，MinerU 实际尝试 5 次并选中 1 次。Native-only 完成 2 页、0 个规划任务。两份输入 SHA、Audit、V1 identity 和 provenance Schema、launchd 成功回执及组清理均通过。MinerU 生命周期、冻结 Profile、预检与 provenance 等定向测试共 118 项通过。
+`case_001` 完成 30 页、19 个规划任务，MinerU 实际尝试 5 次并选中 1 次。Native-only 完成 2 页、0 个规划任务。两份输入 SHA、Audit、V1 identity 和 provenance Schema及组清理均通过。MinerU 生命周期、冻结 Profile、预检与 provenance 等定向测试共 118 项通过。
 
-本机证据目录为 `/private/tmp/pdffast-p0-mineru.Yn2QH0Uw`。其中 `dyld.json` 与 `crash-excerpt.json` 保留库和栈证据，`comparison.log`、`default-repeat.log`、`candidate.log` 和 `ort-only.log` 逐试验记录，`closed-source-pdf` 保存两项 P0 最终源码的受管 PDF 回执和验收产物。
+本机证据目录为 `/private/tmp/pdffast-p0-mineru.Yn2QH0Uw`。其中 `dyld.json` 与 `crash-excerpt.json` 保留库和栈证据，`comparison.log`、`default-repeat.log`、`candidate.log` 和 `ort-only.log` 逐试验记录，`closed-source-pdf` 保存两项 P0 最终源码的 PDF 回执和验收产物。
 
 **`MINERU_SHUTDOWN_STABILITY = PASS`**，结论适用于本机和本次验收样本。

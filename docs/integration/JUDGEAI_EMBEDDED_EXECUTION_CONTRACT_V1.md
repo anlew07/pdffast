@@ -15,18 +15,20 @@
   --json
 ```
 
-预检通过后，使用相同 checkout、Profile 和 Python 环境启动 Embedded CLI。JudgeAI 升级时要重新核对部署身份并完成真实项目联调。采用 macOS 受管模式时，还需运行 [部署 Health](../contracts/deployment_control_v1.md) 并验收 Worker 调用、恢复和取消。
+预检通过后，使用相同 checkout、Profile 和 Python 环境启动 Embedded CLI。JudgeAI 升级时要重新核对部署身份并完成真实项目联调。
+
+JudgeAI 在 macOS 上按发布锁选择支持[直启协议](../contracts/direct_execution_v1.md)的提交。启动前用同一 Python 执行 `python -B -m pdffast.direct_execution capabilities --state-root "$PDFFAST_DIRECT_STATE_ROOT"`。状态目录须为当前账号独占的规范绝对路径，权限为 `0700`。保存返回的 `host_id`，在目标环境验证 Worker 启动、取消和恢复。
 
 ## 调用
 
-JudgeAI 在提交前计算原始 PDF 的 SHA-256 并分配一次性 `run_id`。调用期间保持输入文件不变。部署者应使用私有输出根目录，并保证本次 run 仅由受管 PDFFast 进程写入。部署端提供本地 PDF 路径、输出根目录和锁定 Production Profile。每次新执行使用新的 run_id，PDFFast 独占保留 `output_root/run_id`。
+JudgeAI 在提交前计算原始 PDF 的 SHA-256 并分配一次性 `run_id`。调用期间保持输入文件不变。部署者应使用私有输出根目录，并保证本次 run 仅由本次直启的 Core 写入。部署端提供本地 PDF 路径、输出根目录和锁定 Production Profile。每次新执行使用新的 run_id，PDFFast 独占保留 `output_root/run_id`。
 
 请求采用 [Request Schema](../contracts/embedded_execution_request.v1.schema.json)。下面的摘要是示例值，调用时传入原始 PDF 的实际摘要。
 
 ```json
 {
   "schema_version": "pdffast.execution.request.v1",
-  "run_id": "judge-task-001",
+  "run_id": "judgeai_0123456789abcdef0123456789abcdef",
   "input": {
     "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   },
@@ -34,14 +36,14 @@ JudgeAI 在提交前计算原始 PDF 的 SHA-256 并分配一次性 `run_id`。�
 }
 ```
 
-`run_id` 长度为 1 至 128 字符，首字符为 ASCII 字母、数字或下划线，后续可使用 ASCII 字母、数字、下划线、短横线和点。V1 的 options 为空对象。
+`run_id` 长度为 1 至 128 字符，首字符为 ASCII 字母、数字或下划线，后续可使用 ASCII 字母、数字、下划线、短横线和点。V1 的 options 为空对象。JudgeAI 直启时使用更严格的格式，前缀 `judgeai_` 后跟 32 位小写十六进制字符。
 
-从 PDFFast checkout 根目录运行。从 JudgeAI 调用时，PDF 路径、输出目录、运行标识和预期摘要由业务任务提供。部署预检通过后，也可以在终端手动验证：
+JudgeAI 通过直启监督进程拉起 Embedded runner。下面的命令在 PDFFast checkout 根目录单独验证 Embedded CLI 的解析和回执，进程回收需另测直启入口。
 
 ```bash
 pdf=./document.pdf
 output_root=$(mktemp -d)
-run_id=$(.venv/bin/python -c 'from uuid import uuid4; print(uuid4().hex)')
+run_id=$(.venv/bin/python -c 'from uuid import uuid4; print("judgeai_" + uuid4().hex)')
 expected_sha256=$(.venv/bin/python - "$pdf" <<'PY'
 import hashlib
 import sys
@@ -105,9 +107,11 @@ JudgeAI 重新读取原始 PDF 的 SHA-256
 | `BLOCKED` | 2 | 保存错误码，按请求、输入或环境原因处置 |
 | `FAILED` | 3 | 保存错误与诊断引用，停止评审 |
 | `CANCELLED` | 5 | 保存协作取消状态，停止评审 |
-| `INTERRUPTED` | 由父进程判定 | 异常退出且缺少可确认的最终回执时，结合 OS 退出信息及受管任务回执协调 |
+| `INTERRUPTED` | 由父进程判定 | 异常退出且缺少可确认的最终回执时，核对直启状态和清理证据 |
 
-普通 Python 执行错误返回 `FAILED`。只有父进程能在无可靠终态时判定 `INTERRUPTED`。受管调用持久化 `core_run_id` 与 `job_id` 的关联。同一次执行用原 `JOB_ID` 恢复。主动重跑分配新的 run ID 和 Job ID。部署回执中的历史 `run_id` 字段承载 Job ID。
+普通 Python 执行错误返回 `FAILED`。只有父进程能在无可靠终态时判定 `INTERRUPTED`。
+
+直启监督进程和 Embedded 请求使用相同的 `run_id`。恢复时用原 `host_id`、`run_id` 和状态目录执行 `status` 或 `cancel`。清理尚未确认时，保留原记录并暂缓重试。直启状态为 `COMPLETED` 且 `cleanup_complete=true` 时，按 `core_exit_code` 和上表检查 Embedded 回执。重新解析须分配新的 `run_id`。
 
 ## 责任边界
 

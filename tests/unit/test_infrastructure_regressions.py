@@ -1,5 +1,4 @@
 """运行边界的回归测试。"""
-import contextlib
 import json
 import os
 from pathlib import Path
@@ -67,43 +66,6 @@ def test_native_budget_has_own_error_and_stops_at_first_stage_boundary(tmp_path,
     response = failure.value.to_contract()
     assert response["error"]["code"] == "EXECUTION_TIMEOUT"
     assert response["error"]["stage"] == "native_observation"
-
-
-def test_completed_and_busy_recovery_entries_do_not_block_peers(tmp_path, monkeypatch):
-    from pdffast import deployment_recovery as recovery
-    if sys.platform != "darwin":
-        monkeypatch.setattr(recovery, "_root", lambda root: root)
-    ids = ["a" * 32, "b" * 32, "c" * 32]
-    for identifier in ids:
-        path = tmp_path / identifier
-        path.mkdir(mode=0o700)
-        (path / "plan.json").write_text(json.dumps({"domain":f"user/{os.getuid()}","expires_at":time.time()+60}))
-    (tmp_path / ids[1] / "result.json").write_text(json.dumps({"accepted_exit": True, "cleanup_complete": True}))
-    monkeypatch.setattr(recovery, "_sweep_identity", lambda *args: {})
-    monkeypatch.setattr(recovery, "code_identity", lambda: {})
-    inspected, unloaded = [], []
-    def inspect(path, target, **kwargs):
-        inspected.append(path.name)
-        return "last exit code = 0" if path.name == ids[1] and not unloaded else None
-    monkeypatch.setattr(recovery, "_inspect", inspect)
-    monkeypatch.setattr(recovery, "_bootout", lambda *args: unloaded.append(args[0].name))
-    lock = recovery._controller_lock
-    @contextlib.contextmanager
-    def lock_must_be_bounded(path, *, deadline=None):
-        if path.name == ids[0]:
-            assert deadline is not None
-            raise recovery.ControlError("DEADLINE_EXCEEDED")
-        with lock(path, deadline=deadline):
-            yield
-    monkeypatch.setattr(recovery, "_controller_lock", lock_must_be_bounded)
-    replies = recovery.reconcile_all(tmp_path)
-    assert replies[1]["state"] == "COMPLETED"
-    assert unloaded == [ids[1]]
-    assert json.loads((tmp_path / ids[1] / "completed.json").read_text()) == replies[1]
-    assert ids[2] in inspected
-    inspected.clear()
-    assert recovery.reconcile(tmp_path, ids[1])["state"] == "COMPLETED"
-    assert not inspected
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="kqueue 监督仅支持 macOS")
@@ -210,25 +172,3 @@ def test_locked_budget_includes_preflight(tmp_path, monkeypatch):
     error = failure.value.to_contract()["error"]
     assert (error["code"], error["stage"]) == ("EXECUTION_TIMEOUT", "production_preflight")
     assert not (tmp_path / "out" / "preflight-timeout").exists()
-
-
-def test_completed_receipt_stays_available_when_bootout_needs_retry(tmp_path, monkeypatch):
-    from pdffast import deployment_recovery as recovery
-
-    if sys.platform != "darwin":
-        monkeypatch.setattr(recovery, "_root", lambda root: root)
-    identifier = "a" * 32
-    path = tmp_path / identifier
-    path.mkdir(mode=0o700)
-    (path / "plan.json").write_text(json.dumps({"domain": f"user/{os.getuid()}","expires_at":time.time()+60}))
-    (path / "result.json").write_text(json.dumps({"accepted_exit": True, "cleanup_complete": True}))
-    monkeypatch.setattr(recovery, "_inspect", lambda *args, **kwargs: "last exit code = 0")
-    def fail_to_unload(*args):
-        raise recovery.ControlError("LAUNCHD_UNAVAILABLE")
-    monkeypatch.setattr(recovery, "_bootout", fail_to_unload)
-    assert recovery.reconcile(tmp_path, identifier) == {
-        "run_id": identifier, "state": "COMPLETED", "accepted_exit": True,
-    }
-    assert (path / "completed.json").is_file()
-    with pytest.raises(recovery.ControlError, match="LAUNCHD_UNAVAILABLE"):
-        recovery.reconcile(tmp_path, identifier, require_cleanup=True)

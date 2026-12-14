@@ -1,6 +1,8 @@
 # PDFFast V1 进程监管验收
 
-## 当前进程架构与原问题
+这份历史记录验证独立进程组的底层行为。JudgeAI 现行入口为 [macOS 直启协议](../contracts/direct_execution_v1.md)，包含组内守护进程和持久化清理回执。下表的场景 J 仅描述当时的底层实验。
+
+## 当时的进程架构与原问题
 
 | 核查项 | 结论 |
 | --- | --- |
@@ -54,23 +56,9 @@
 
 真实 `case_001` 以 Supervisor 包裹 `scripts.verify_production_governance --child` 复跑，47.4272 秒总耗时，Core 0，清理 0.0029 秒，剩余进程 0。30 页、19 个规划任务、三种 Provider 均产生选中结果，Audit 与 V1 输入及来源校验通过。首次真实复跑发现的 Indra 启动语法错误已修复并纳入合成 Worker 回归。该真实验收为未提交候选，正式 pin 需从获批 clean Commit 重建。
 
-## JudgeAI 接入需求
-
-需要调整 JudgeAI 的进程启动与终态判定，V1 业务字段接线沿用现有实现。本轮只读审阅了 JudgeAI，接入验收仍待执行。
-
-1. 每次运行建立独立匿名存活管道 `owner_read, owner_write = os.pipe()`，用 `Popen(..., start_new_session=True, pass_fds=(owner_read,))` 启动 Supervisor。JudgeAI 关闭本地读端，独占写端，保持写端不可继承且不写数据。Supervisor 只持读端。Supervisor 启动 Core 时关闭该读端的继承。
-2. 由已锁定的 PDFFast Python 启动 Supervisor，传入有限的正超时、全新绝对日志路径、`--owner-fd` 和现有 embedded runner 命令。`--` 之后的参数按原样传给 Core。项目根、V1 pin、输入、输出根和 run ID 都沿用当前受信调用路径。Supervisor stdout 只读一个最终 JSON 对象。
-3. 用户取消时向 Supervisor PID 发 SIGTERM，或关闭写端触发 EOF，并等待其回收。任务超时由 Supervisor 负责升级，JudgeAI 等它返回。5 秒宽限期从取消或任务超时触发时开始。若 Supervisor 失败或未返回且外部监管已就绪，调用外部监管回收本次任务范围，禁止把无确认当成成功。
-4. 验收拒绝 Supervisor 非零退出、响应缺失/损坏、Core 非零退出、异常原因或清理未确认。先判定进程终态，再读取本次最终 manifest 并执行现有 V1 检查。Supervisor 自身故障及目标生产平台必须通过部署级隔离验证。
-5. 以真实 JudgeAI 调用在目标系统重做 A–J，确认取消宽限、并发和缓存命中前的失败处理。目标为 Linux 时使用其平台可验证的进程监管实现并单独验收，当前 Darwin 实现将拒绝运行。
-
-### 复制给 JudgeAI Codex 的提示词
-
-> 在 JudgeAI 的 PDFFast V1 独立工作区实现进程监管接入，保持 V1 Profile、指纹、provenance、缓存和 Alembic 合同。先只读审阅 `backend/app/integrations/pdffast_embedded_adapter.py` 的 `_execute` 和 `_stop_process`，以及 embedded runner 的 SIGTERM/cancellable_parse 路径。PDFFast 端使用 `python -m pdffast.process_supervisor --timeout SECONDS --log ABSOLUTE_NEW_LOG --owner-fd READ_FD -- <existing_core_command...>`，仅在已验收的 Darwin 环境启用该实现。JudgeAI 启动独立 session 的 Supervisor，只向它传入专属匿名管道读端，JudgeAI 独占不可继承的写端。让 Supervisor 负责 timeout 和 Core/Worker 组回收，取消时用 TERM 或 EOF，等待最多 5 秒，再交由目标环境的独立任务监管处理失败。只有 Supervisor 退出 0 且 JSON 的 reason 为 CORE_EXITED、core_returncode 为 0、cleanup_complete 和 accepted_exit 均为 true 时，才执行现有 run ID、PDF SHA、Audit、provenance 和 pin 校验。测试外部 SIGABRT/SIGKILL、超时、父调用方被杀、Supervisor 被杀、并发隔离、Worker 异常和已写产物后异常退出。目标系统必须证明 Supervisor 停止后仍可按任务范围回收后代。保持 WAITING_FOR_PDFFAST_RELEASE，待获批新发布身份与部署门禁均完成后才解锁。
-
 ## 复现命令
 
-从 PDFFast 仓库根目录执行，证据目录为新目录。故障脚本输出 J 的 `NOT_PROTECTED` 表示复现了当前限制。
+从 PDFFast 仓库根目录执行，证据目录为新目录。故障脚本输出 J 的 `NOT_PROTECTED` 表示复现了独立进程组实验的限制。JudgeAI 直启回收由 `tests/unit/test_direct_execution.py` 和 `tests/unit/test_direct_execution_recovery.py` 验证。
 
 ```bash
 review_root="$(mktemp -d /tmp/pdffast-process-review.XXXXXXXX)"

@@ -108,4 +108,4 @@ curl -fsS -F 'file=@./document.pdf;type=application/pdf' \
 
 ## 嵌入式调用
 
-如果调用方需要固定 Profile、逐次核对输入摘要并消费版本化回执，可使用 `PDFFastParser.parse_request(pdf_path, request)` 或 Embedded CLI。 [Embedded Execution V1](contracts/embedded_execution_v1.md) · [JudgeAI 接入指南](integration/JUDGEAI_EMBEDDED_EXECUTION_CONTRACT_V1.md) · [部署恢复](contracts/deployment_control_v1.md)
+如果调用方需要固定 Profile、逐次核对输入摘要并消费版本化回执，可使用 `PDFFastParser.parse_request(pdf_path, request)` 或 Embedded CLI。 [Embedded Execution V1](contracts/embedded_execution_v1.md) · [JudgeAI 接入指南](integration/JUDGEAI_EMBEDDED_EXECUTION_CONTRACT_V1.md) · [macOS 直启协议](contracts/direct_execution_v1.md)

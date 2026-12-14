@@ -4,7 +4,7 @@
 
 ## 1. 合同范围
 
-Embedded V1 汇集输入身份、生产身份、Provider 执行证据和可验证的产物。调用方负责提供 PDF 与预期摘要、保存执行结果并完成验证。PDFFast 根据锁定 Profile、质量门禁和候选链决定如何解析。进程任务状态由 [Deployment Control V1](deployment_control_v1.md)管理。现有 HTTP 服务有独立的请求与响应结构。
+Embedded V1 汇集输入身份、生产身份、Provider 执行证据和可验证的产物。调用方负责提供 PDF 与预期摘要、保存执行结果并完成验证。PDFFast 根据锁定 Profile、质量门禁和候选链决定如何解析。JudgeAI 在 macOS 上通过[直启协议](direct_execution_v1.md)启动 Core 并核对清理回执。现有 HTTP 服务有独立的请求与响应结构。
 
 ## 2. 请求和执行入口
 
@@ -50,16 +50,9 @@ Provider、Profile、质量阈值、回退链、路径和模型参数由部署�
 | `parser_provenance` | 锁定 Profile 身份、实际 Provider 计数、任务结果计数、执行状态、Audit 和输出门禁 |
 | `ParseResult` | 已暴露 canonical、markdown、audit、artifacts、production_manifest、parser_provenance |
 
-### 2.3 已有身份与恢复能力
+### 2.3 直启身份
 
-- Core 的 `run_id` 是一次解析执行的身份；锁定模式要求单段安全名称，并拒绝重复使用已保留的 run 目录。
-- `deployment_recovery.prepare()` 生成独立的 32 位 `JOB_ID`，代表受管 OS 进程任务，不是 Core run_id。
-- `deployment_control_v1.md` 已要求调用方持久化 `JOB_ID` 与 Core `run_id` 的对应关系。
-- Worker/Manager 恢复时应使用原 `JOB_ID` 执行 `reconcile`，并由原任务继续协调。
-- 用户主动重新解析时创建新的 Core `run_id` 和新的 `JOB_ID`。
-- 当前恢复机制是进程任务恢复和回执协调，不是解析 Pipeline 的断点续跑。
-
-**兼容性提醒：** deployment control V1 的 JSON 回执字段名 `run_id` 历史上承载的是 `JOB_ID`。它不能被解释为 Core 解析 `run_id`。JudgeAI 持久化字段应分别命名为 `job_id` 与 `core_run_id` 两个名字。
+Core 的 `run_id` 标识一次解析，锁定模式拒绝重复使用已保留的运行目录。JudgeAI 直启时使用 `judgeai_` 加 32 位小写十六进制字符，监督进程与 Embedded 请求共用这个标识。调用方将 `run_id` 和 `capabilities` 返回的 `host_id` 绑定到本次业务尝试。
 
 ## 3. 结果入口与失败边界
 
@@ -75,7 +68,7 @@ Python 调用的执行失败由类型化异常表达，调用方可用 `to_contr
 
 - Production Parser Identity V1
 - Parser Provenance V1
-- Deployment Control V1
+- [Embedded Direct Execution V1](direct_execution_v1.md)
 
 继续以 `result/manifest.json` 作为每次成功/部分完成解析的权威结果入口，在现有字段上增加 `execution_contract` 字段；不另造一套互相竞争的 Manifest。Schema 位于 [`embedded_execution.v1.schema.json`](embedded_execution.v1.schema.json)。
 
@@ -182,24 +175,18 @@ Provider 链耗尽且没有策略允许的终态保留时，现有 Canonical 门
 - JudgeAI 仍应在解析完成后重新计算原始 PDF SHA-256，与执行 Manifest 的输入 SHA 比较；不一致即拒收。
 - JudgeAI 对每个交付产物重新计算 SHA-256 和字节数，与 PDFFast Manifest 比较。
 - JudgeAI 还应验证所有产物路径均位于该 `run_id` 的输出根目录内。
-- 不能仅凭文件存在、HTTP/进程退出码为 0、或 deployment state 为 `COMPLETED` 就接受解析结果。
+- 即使文件存在、进程退出码为 0 且直启状态为 `COMPLETED`，也应完成上述核验后再接受解析结果。
 
 ## 6. 执行身份与恢复约定
 
-调用方持久化关联：
+JudgeAI Worker 重启或请求超时后，在原主机和原状态目录下，使用保存的 `host_id` 和 `run_id` 执行 `status`。需要停止时执行 `cancel`，再核对清理结果。
 
-```text
-review_task_id
-  ├── core_run_id       # PDFFast ParseService.run_id
-  └── job_id            # deployment_recovery.prepare() 返回的 JOB_ID
-```
+- `RUNNING` 表示本次尝试仍在执行。继续查询，避免重复启动。
+- `MISSING` 或 `PENDING` 表示尚未确认清理。保留原始证据，暂缓重试。
+- `COMPLETED` 表示 Core 已正常退出并清理进程组。检查 `cleanup_complete`、`core_exit_code` 和 Embedded 回执，按第 4.3 节处理相应结果。监督命令的退出码仅表示协议调用是否成功。
+- `INTERRUPTED` 或 `CANCELLED` 时不得发布目录内的残留产物。确认清理完成后，由调用方决定是否重试。
 
-- 请求超时、JudgeAI Worker 重启：使用原 `job_id` 查询/协调，不重新启动 Core。
-- Job 为 RUNNING：继续查询原 Job。
-- Job 为 COMPLETED：先核对 `accepted_exit`、`cleanup_complete`，再读取并验证原 `core_run_id` 的 Manifest 和产物。
-- Job 为 FAILED、CANCELLED、CANCEL_PENDING 或状态不确定：不得接收已有部分产物为成功；按 Deployment Control V1 的规则继续协调或失败处理。
-- 用户主动重新解析：创建新的 `core_run_id` 和 `job_id`，保留旧运行证据。
-- 不要求 PDFFast 根据 run_id 自动重放或从中间 Stage 恢复。
+重新解析需要新的 `run_id`。状态查询与取消仅核对原执行及回收情况，不会从中间阶段续跑解析。
 
 ## 7. Python 对象与 CLI 的兼容性
 
@@ -211,4 +198,4 @@ review_task_id
 
 `scripts/verify_production_governance.py` 独立核对 Schema、根 Manifest、Provenance、Provider Manifest 和实际策略，重新计算产物 SHA-256 及字节数，并校验 run-relative 路径、任务 ID、尝试顺序和 batch history。完整交付要求输入和产物身份一致、Audit 通过、状态为 `SUCCESS`。
 
-当前实现的合同、产物篡改、异常和受管恢复边界由本地测试覆盖。[B06-A5](../reviews/B06-A5_REAL_PDF_ACCEPTANCE.md)记录五份文件的输入核验及一份代表样本的真实 Embedded 解析。部署时仍需对目标机器、锁定提交与业务适配器验收。
+当前实现的合同、产物篡改、异常和直启恢复边界由本地测试覆盖。[B06-A5](../reviews/B06-A5_REAL_PDF_ACCEPTANCE.md)记录五份文件的输入核验及一份代表样本的真实 Embedded 解析。部署时仍需对目标机器、锁定提交与业务适配器验收。

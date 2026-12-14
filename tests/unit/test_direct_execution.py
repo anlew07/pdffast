@@ -117,6 +117,43 @@ def test_direct_run_preserves_partial_exit_and_verifiable_status(run, ignore_sig
     assert (state / f"{run_id}.log").read_text() == "result\n"
 
 
+@pytest.mark.parametrize("locked", [False, True])
+def test_worker_and_model_child_share_direct_core_session(run, locked):
+    state, run_id = run
+    worker_program = """
+import json, os, subprocess, sys
+session = subprocess.check_output(
+    [sys.executable, "-c", "import os; print(os.getsid(0), os.getpgrp())"],
+    text=True, start_new_session=True,
+)
+print(json.dumps({"status": "READY", "worker": [os.getsid(0), os.getpgrp()],
+                  "model": list(map(int, session.split()))}), flush=True)
+sys.stdin.readline()
+print(json.dumps({"status": "BYE"}), flush=True)
+"""
+    code = f"""
+import json, os, sys
+from pathlib import Path
+from pdffast.providers.workers import JsonLineWorker
+
+worker = JsonLineWorker(python_executable=Path(sys.executable), dependency_probe_code="",
+                        worker_code={worker_program!r}, locked_runtime={locked!r})
+try:
+    info = worker.start()
+    print(json.dumps([os.getpid(), info["worker"], info["model"]]))
+finally:
+    worker.close()
+"""
+    with supervise(run, code, timeout=10) as (process, _):
+        outcome = received(process)
+    log = (state / f"{run_id}.log").read_text()
+    assert outcome["state"] == "COMPLETED" and outcome["core_exit_code"] == 0, log
+    pid, worker, model = json.loads(log)
+    assert pid == outcome["scope"]["group"]
+    assert worker == model == [pid, pid]
+    assert outcome["cleanup_complete"] is True
+
+
 def test_cancel_before_supervisor_claim_prevents_late_start(run):
     state, run_id = run
     missing = control(state, "status", run_id)

@@ -9,7 +9,7 @@ Ruff 0.16.4 使用仓库现有规则。初扫范围是相对 `HEAD` 已修改及
 | 本次新增 | 22 | 已修复。基线缺少对应诊断 |
 | 合计 | 72 | 初扫范围 |
 
-表中数字为**修复前**工作区的位置，箭头后的数字为 HEAD 对应位置。未列入表的文件在本轮初扫没有诊断。
+表中数字为**修复前**工作区的位置，箭头后的数字为 HEAD 对应位置。总数沿用当时的完整扫描记录，明细仅保留仍与项目相关的条目。
 
 | 文件 | 旧基线 | 本次触发 | 本次新增 |
 | --- | --- | --- | --- |
@@ -17,7 +17,6 @@ Ruff 0.16.4 使用仓库现有规则。初扫范围是相对 `HEAD` 已修改及
 | `pdffast/application/parse_service.py` | — | `I001` 3 → 3 | — |
 | `pdffast/application/production_preflight.py` | — | — | `PLR0402` 5 |
 | `pdffast/application/production_profile.py` | — | — | `I001` 3<br>`TRY004` 84 |
-| `pdffast/deployment_recovery.py` | — | — | `FURB167` 187<br>`FURB167` 208 |
 | `pdffast/fallback/executor.py` | `UP035` 9 → 8<br>`F401` 11 → 10<br>`TRY004` 99 → 96<br>`BLE001` 209 → 195<br>`G201` 275 → 261<br>`TRY004` 389 → 375 | `I001` 1 → 1 | — |
 | `pdffast/fallback/policy.py` | `EXE001` 1 → 1<br>`UP009` 2 → 2<br>`TRY004` 84 → 84<br>`TRY004` 109 → 109<br>`TRY004` 157 → 157<br>`TRY004` 664 → 664 | — | — |
 | `pdffast/pipeline/context.py` | `I001` 3 → 3<br>`UP037` 50 → 49 | — | — |
@@ -35,7 +34,6 @@ Ruff 0.16.4 使用仓库现有规则。初扫范围是相对 `HEAD` 已修改及
 | `scripts/verify_production_governance.py` | — | — | `I001` 3<br>`F401` 7<br>`BLE001` 121 |
 | `tests/contracts/test_frozen_configs.py` | `I001` 1 → 1 | — | — |
 | `tests/unit/test_cli_log_output.py` | `F401` 7 → 7 | — | — |
-| `tests/unit/test_deployment_recovery.py` | — | — | `F401` 9 |
 | `tests/unit/test_parser_provenance.py` | — | — | `I001` 15<br>`I001` 84<br>`I001` 98<br>`I001` 119 |
 | `tests/unit/test_process_supervision.py` | — | — | `PLW1510` 16<br>`PLW1510` 23 |
 | `tests/unit/test_production_preflight.py` | — | — | `I001` 1<br>`I001` 91<br>`I001` 180<br>`I001` 236 |

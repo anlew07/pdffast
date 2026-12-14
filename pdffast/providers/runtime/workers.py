@@ -22,7 +22,6 @@ from pdffast.runtime import ParseCancelledError, check_parse_cancelled
 from ..base import ProviderPreflight, ProviderTask, RawProviderResult, validate_asset_stat_snapshot
 
 SUPERVISED_CORE_PID = "PDFFAST_SUPERVISED_CORE_PID"
-MANAGED_JOB_PGID = "PDFFAST_MANAGED_JOB_PGID"
 _WORKER_STDERR_LIMIT = 8192
 
 
@@ -388,17 +387,12 @@ class JsonLineWorker:
                 )
         if not self.python_executable.exists():
             raise FileNotFoundError(self.python_executable)
-        job = os.environ.get(MANAGED_JOB_PGID)
         core = os.environ.get(SUPERVISED_CORE_PID)
-        # Worker 归已验证的运行范围管理，服务商配置档不改变进程归属。
-        supervised = job is not None or core is not None
+        # 直启 Core 必须是独立会话和进程组的首进程。
+        supervised = core is not None
         if supervised:
             pid = os.getpid()
-            grouped = (
-                job == str(os.getpgid(pid)) == str(os.getppid())
-                if job is not None else os.getpgid(pid) == os.getsid(pid) == pid
-            )
-            if core != str(pid) or not grouped:
+            if core != str(pid) or os.getpgid(pid) != pid or os.getsid(pid) != pid:
                 raise RuntimeError("invalid supervised Core session")
         else:
             self._snapshot_sentinels()

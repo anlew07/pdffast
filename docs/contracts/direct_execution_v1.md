@@ -1,6 +1,6 @@
 # Embedded Direct Execution V1
 
-On macOS, JudgeAI launches the direct supervisor for one already reserved Embedded V1 run. The supervisor performs process containment and writes local cleanup evidence. JudgeAI owns the business lease, retry policy, and result publication. The legacy deployment recovery commands remain available for existing launchd jobs.
+On macOS, JudgeAI launches the direct supervisor for one already reserved Embedded V1 run. The supervisor performs process containment and writes local cleanup evidence. JudgeAI owns the business lease, retry policy, and result publication.
 
 ## Commands
 
@@ -11,7 +11,7 @@ python -B -m pdffast.direct_execution status --state-root <private-directory> --
 python -B -m pdffast.direct_execution cancel --state-root <private-directory> --host-id <id> --run-id <judgeai-id>
 ~~~
 
-Run `capabilities` first to initialize the private directory on the executing host. Normal callers persist its `host_id` in the business record and pass it on every operation. The identifier is tied to the directory incarnation and stable machine identity. A replaced state directory or a different host requires operator evidence before JudgeAI can retire the old attempt. On the same installation, a new kernel boot proves prior processes ended. The supervisor writes a durable HOST_REBOOT cleanup receipt for prior unfinished attempts and retains prior terminal receipts. Missing or unreadable evidence leaves the attempt pending.
+Use an absolute, canonical path to a private state directory owned by the executing account (mode `0700`). Run `capabilities` first to initialize it. Use `judgeai_` followed by 32 lowercase hexadecimal digits for each `run_id`. Pass the same ID to the Embedded request. Normal callers persist its `host_id` in the business record and pass it on every operation. The identifier is tied to the directory incarnation and stable machine identity. A replaced state directory or a different host requires operator evidence before JudgeAI can retire the old attempt. On the same installation, a new kernel boot proves prior processes ended. The supervisor writes a durable HOST_REBOOT cleanup receipt for prior unfinished attempts and retains prior terminal receipts. Missing or unreadable evidence leaves the attempt pending.
 
 The Worker holds the only write end of the owner lifetime pipe. The optional start descriptor is a bidirectional socket. The supervisor sends `R` only after persisting the claim and scope. The Worker reviews its business lease and sends `1` to authorize work. Cancellation or lease-holder loss before authorization closes the startup gate. Neither descriptor is inherited by providers. `run` blocks until the supervisor emits an outcome, outside of the Worker's business transaction.
 

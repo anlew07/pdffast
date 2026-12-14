@@ -23,7 +23,7 @@ Embedded 调用先记录 `run_id`、退出码、`error.code`、`error.stage` 和
 | `PROVIDER_INITIALIZATION_FAILED`、`PROVIDER_EXECUTION_FAILED` | 根据回执中的 Provider、失败阶段和任务标识定位本机日志。 |
 | `OUTPUT_VALIDATION_FAILED`、`NO_USABLE_RESULT` | 检查 Audit、渲染诊断和实际正文。该次执行的中间产物只能用于诊断。 |
 
-`PARTIAL_SUCCESS` 包含可用结果和未解决证据，按 [JudgeAI 接入合同](integration/JUDGEAI_EMBEDDED_EXECUTION_CONTRACT_V1.md)转人工处理。受管 Job 的状态恢复和取消见 [部署恢复合同](contracts/deployment_control_v1.md)。
+`PARTIAL_SUCCESS` 包含可用结果和未解决证据，按 [JudgeAI 接入合同](integration/JUDGEAI_EMBEDDED_EXECUTION_CONTRACT_V1.md)转人工处理。macOS 上使用原 `host_id` 和 `run_id` 查询或取消直启任务。若 `cleanup_complete` 为 `false`，保留原状态目录并继续核对，避免重复启动。详见 [直启协议](contracts/direct_execution_v1.md)。
 
 ## 终端出现大量 Stage 输出
 

@@ -28,5 +28,5 @@
 
 - [Embedded Execution V1 规范](contracts/embedded_execution_v1.md)定义版本化请求、结果与错误。
 - [生产解析身份合同](contracts/production_parser_identity_v1.md)与 [Parser Provenance 合同](contracts/parser_provenance_v1.md)定义环境身份和执行来源。
-- [部署恢复合同](contracts/deployment_control_v1.md)说明进程监管和部署健康检查。
+- [macOS 直启协议](contracts/direct_execution_v1.md)说明能力检查、启动授权、取消和进程回收。
 - [JudgeAI 接入指南](integration/JUDGEAI_EMBEDDED_EXECUTION_CONTRACT_V1.md)覆盖固定版本、部署预检、退出码和产物核验。 [真实 PDF 验收记录](reviews/B06-A5_REAL_PDF_ACCEPTANCE.md)
