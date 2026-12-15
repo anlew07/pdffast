@@ -41,10 +41,27 @@ result_manifest
 ```
 
 - 最小模式为每次运行单独保存补解析 PNG，完整成功后回收这些图片。失败或部分成功时，已生成的补解析图片保留用于排查。历史运行目录按原有策略保留。
+- 页面证据在内存中传给后续阶段。`minimal` 跳过 `01_stage1/page_snapshot.jsonl` 的写入，`page_profile.json` 中的 `snapshot_file` 为 `null`。需要逐页回放原始证据时，使用 `diagnostic` 或 `full`。
+- 快照未写入时，`07_stage7/evidence_manifest.json` 的 `inputs.stage1_snapshot` 同样为 `null`。最小模式对该清单和 `06_stage6/` 下的 `noise_candidates.json`、`reading_order.json`、`paragraphs.json` 使用紧凑 JSON。参与正式文档输入校验的 `normalized_text_flow.json` 保留原格式。
 - 最小模式只在 result/ 写一份结构化文档、Markdown 和审计结果，跳过质量探针图片，以及表格、正文流、证据、质量判断和补解析计划的 Markdown 视图。跨页段落的诊断 JSON 也只在诊断和完整模式生成。最小模式的结构化文档使用紧凑 JSON，字段和内容与其他模式相同。
 - 最小模式的逐任务 JSON 在 selected_canonical 保存一份选中结果。接受该结果的尝试保留工具、状态和诊断数据，复用这份内容。失败尝试仍保留自身的规范化结果。
 - 最小模式的规范文档在 `fallback_overlays` 保存回退正文。原生记录通过 `fallback_task_ids` 引用对应任务。
 - 诊断模式和完整模式保留详细的逐任务字段、补解析图片、探针裁图、诊断 Markdown 和结果快照。完整模式还会公开内部产物路径。
+
+## 回放一次补识别尝试
+
+在 `09_8_production_fallback/selected_predictions/<task_id>.json` 中查看 `attempts`。最小模式已采用的预测见 `selected_canonical`，其他已规范化的尝试见各自的 `canonical`。
+
+新运行把每次尝试的输出分开存放，`chain_index` 从 0 开始。进入规范化阶段后，目录中会包含以下文件。
+
+```text
+09_8_production_fallback/provider_raw/<task_id>.attempt-<chain_index>/
+  runtime_manifest.json
+  task_result.json
+  …                        # 引擎生成的原生文件，随引擎而异
+```
+
+回放时按预测的 `source_artifacts` 查找 `benchmark_manifest` 和 `task_result`，逐一核对相应的 SHA-256。旧运行可能共用根目录的 `runtime_manifest.json`。若该文件已被后续尝试覆盖，原摘要无法通过校验。新目录布局只适用于新运行，Embedded V1 的公开文件路径保持不变。
 
 ## 使用方式
 

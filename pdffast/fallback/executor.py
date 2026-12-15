@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterator
 from pdffast.errors import ExecutionTimeoutError
 from pdffast.fallback.policy import ProviderExecutionPlan
 from pdffast.fallback.predictions import can_select_source_image
+from pdffast.pipeline.artifacts import ProviderArtifactPaths
 from pdffast.providers.base import (
     Provider, ProviderAssetIntegrityError, ProviderTask, RawProviderResult,
 )
@@ -150,6 +151,8 @@ def execute_provider_plan(
     policy_ids = [str(task.get("task_id") or "") for task in tasks]
     if not all(policy_ids) or len(set(policy_ids)) != len(policy_ids):
         raise ValueError("execution plan task_id is empty or duplicated")
+    if any(Path(key).name != key or key in {".", ".."} for key in policy_ids):
+        raise ValueError("execution plan task_id must be a single filename component")
 
     observation = current_observation()
     if observation is not None:
@@ -159,9 +162,11 @@ def execute_provider_plan(
             policy, provider_configs, registry=registry, locked_routes=locked_routes,
         )
 
-    output_dir = Path(output_dir)
-    selected_dir = output_dir / "selected_predictions"
+    paths = ProviderArtifactPaths.for_execution(Path(output_dir))
     task_index = {str(task["task_id"]): task for task in tasks}
+    chains = {key: _provider_chain(task) for key, task in task_index.items()}
+    # 统计所有未消耗的候选位置，包括其他任务可能在后续轮次才需要的引擎。
+    remaining = Counter(name for chain in chains.values() for name in chain)
     states = {
         task_id: {
             "next_index": 0,
@@ -179,17 +184,36 @@ def execute_provider_plan(
     prepared_inputs: set[str] = set()
     batch_history: list[dict[str, Any]] = []
 
+    def close_providers(names: list[str], *, preserve_error: bool = False) -> None:
+        cleanup_errors: list[tuple[str, BaseException]] = []
+        for name in names:
+            provider = providers.pop(name)
+            try:
+                provider.close()
+            except BaseException as exc:
+                cleanup_errors.append((name, exc))
+                if observation is not None:
+                    observation.failure("provider_cleanup_failed", exc, provider=name)
+                else:
+                    logging.getLogger(__name__).error("Provider cleanup failed: %s", name, exc_info=True)
+        if cleanup_errors and not preserve_error:
+            failed_provider, cleanup_error = cleanup_errors[0]
+            if observation is not None:
+                observation.mark_provider_cleanup_failure(failed_provider)
+            raise cleanup_error
+
     execution_error: BaseException | None = None
     try:
         wave = 0
-        while not all(state["done"] for state in states.values()):
+        completed = 0
+        while completed < len(policy_ids):
             groups: dict[str, list[str]] = defaultdict(list)
             for task_id in policy_ids:
                 state = states[task_id]
                 if state["done"]:
                     continue
                 task = task_index[task_id]
-                chain = _provider_chain(task)
+                chain = chains[task_id]
                 if state["next_index"] >= len(chain):
                     terminal = task.get("terminal_fallback")
                     if isinstance(terminal, dict) and terminal.get("action"):
@@ -197,8 +221,9 @@ def execute_provider_plan(
                     else:
                         state["failure"] = True
                     state["done"] = True
+                    completed += 1
                     if observation is not None:
-                        observation.tasks_completed(sum(s["done"] for s in states.values()))
+                        observation.tasks_completed(completed)
                     continue
                 groups[chain[state["next_index"]]].append(task_id)
 
@@ -218,7 +243,8 @@ def execute_provider_plan(
                                 if callable(set_deadline):
                                     set_deadline(deadline)
                         with _provider_operation(deadline):
-                            preflight = provider.preflight()
+                            probe = getattr(provider, "preflight_for_execution", provider.preflight)
+                            preflight = probe()
                         if not preflight.available:
                             raise RuntimeError(
                                 f"provider preflight failed: {provider_name}: {preflight.detail}"
@@ -254,6 +280,7 @@ def execute_provider_plan(
                 for task_id in task_ids:
                     check_execution_deadline(deadline)
                     task = task_index[task_id]
+                    chain = chains[task_id]
                     state = states[task_id]
                     startup_error = startup_errors.get(provider_name)
                     if startup_error is None and materialize_input is not None and task_id not in prepared_inputs:
@@ -270,26 +297,28 @@ def execute_provider_plan(
                         canonical = _failed_prediction(task_id, provider_name, startup_error)
                     else:
                         try:
+                            # 同一任务的不同候选也需独立回放。引擎可能复用固定文件名或清空输出子目录。
+                            attempt_dir = paths.attempt_dir(task_id, state["next_index"])
+                            metadata = deepcopy(task) if locked_routes is not None else task.copy()
+                            metadata["raw_output_dir"] = str(attempt_dir)
                             with _provider_operation(deadline):
                                 raw = provider.execute(
                                     ProviderTask(
                                         task_id=task_id,
                                         capability_route=str(task.get("capability_route") or ""),
                                         input_image=Path(str(task.get("input_image") or "")),
-                                        metadata=deepcopy(task) if locked_routes is not None else task,
+                                        metadata=metadata,
                                         deadline=deadline,
                                     )
                                 )
                             if locked_routes is not None and (raw.provider != provider_name or raw.task_id != task_id):
                                 raise ProviderClosureError(f"task={task_id}: Provider result identity mismatch")
-                            raw_path = output_dir / "provider_raw" / f"{task_id}.json"
-                            manifest_path = output_dir / "provider_raw" / "runtime_manifest.json"
                             with _provider_operation(deadline):
                                 canonical = normalizer(
                                     raw,
                                     task,
-                                    result_path=raw_path,
-                                    manifest_path=manifest_path,
+                                    result_path=attempt_dir / "task_result.json",
+                                    manifest_path=attempt_dir / "runtime_manifest.json",
                                 )
                             if locked_routes is not None and (
                                 canonical.get("task_id") != task_id
@@ -320,7 +349,7 @@ def execute_provider_plan(
                     )
                     if (
                         triggers == ["EMPTY_TEXT_WHEN_REQUIRED"]
-                        and state["next_index"] + 1 == len(_provider_chain(task))
+                        and state["next_index"] + 1 == len(chain)
                         and can_select_source_image(task, state["attempts"], canonical)
                     ):
                         accepted, triggers = True, []
@@ -337,17 +366,23 @@ def execute_provider_plan(
                         # 已接受的预测由包装对象中的 selected_canonical 保存。
                         del attempt["canonical"]
                     state["attempts"].append(attempt)
+                    remaining[provider_name] -= 1
                     if accepted:
+                        # 结果已采用，未尝试的后续候选也不再需要。
+                        remaining.subtract(chain[state["next_index"] + 1:])
                         state["selected_provider"] = provider_name
                         state["selected_canonical"] = canonical
                         state["done"] = True
+                        completed += 1
                     else:
                         state["next_index"] += 1
                     if observation is not None:
                         observation.task_finished(
-                            accepted=accepted, completed=sum(s["done"] for s in states.values()),
+                            accepted=accepted, completed=completed,
                             status=str(canonical.get("status") or ""),
                         )
+            # 同轮所有分组派发结束后统一释放，清理异常不能跳过同轮的其他服务商。
+            close_providers([name for name in providers if remaining[name] == 0])
             wave += 1
     except BaseException as exc:
         execution_error = exc
@@ -355,23 +390,7 @@ def execute_provider_plan(
             observation.failure("provider_execution_failed", exc)
         raise
     finally:
-        cleanup_errors: list[tuple[str, BaseException]] = []
-        for provider_name, provider in providers.items():
-            try:
-                provider.close()
-            except BaseException as exc:
-                cleanup_errors.append((provider_name, exc))
-                if observation is not None:
-                    observation.failure("provider_cleanup_failed", exc, provider=provider_name)
-                else:
-                    logging.getLogger(__name__).error(
-                        "Provider cleanup failed: %s", provider_name, exc_info=True,
-                    )
-        if cleanup_errors and execution_error is None:
-            failed_provider, cleanup_error = cleanup_errors[0]
-            if observation is not None:
-                observation.mark_provider_cleanup_failure(failed_provider)
-            raise cleanup_error
+        close_providers(list(providers), preserve_error=execution_error is not None)
 
     # 只有在时限内走完整条链，才能按策略记录终止保全。
     check_execution_deadline(deadline)
@@ -415,7 +434,7 @@ def execute_provider_plan(
         if not compact_selected_predictions:
             # 完整模式继续提供旧调用方使用的字段别名。
             wrapper["canonical_prediction"] = state["selected_canonical"]
-        selected_path = selected_dir / f"{task_id}.json"
+        selected_path = paths.selected_prediction(task_id)
         _write_json(selected_path, wrapper, compact=compact_selected_predictions)
         selected_predictions.append(wrapper)
         selected_index.append(
@@ -455,7 +474,7 @@ def execute_provider_plan(
         "selected_predictions": selected_index,
     }
     check_execution_deadline(deadline)
-    _write_json(output_dir / "production_execution_manifest.json", manifest)
+    _write_json(paths.production_manifest, manifest)
     index = {
         "schema_version": "1.0",
         "stage": 9,
@@ -466,7 +485,7 @@ def execute_provider_plan(
         "task_count": len(selected_index),
         "items": selected_index,
     }
-    _write_json(output_dir / "selected_prediction_index.json", index)
+    _write_json(paths.selected_index, index)
     if observation is not None:
         observation.providers_finished()
     return ProviderExecutionResult(manifest, index, selected_predictions)

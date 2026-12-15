@@ -276,6 +276,7 @@ def run_core_pipeline(
                 pdf_path=context.pdf,
                 profile_output=native.profile,
                 snapshot_output=native.snapshot,
+                write_snapshot=keep_diagnostics,
                 table_mode=context.table_mode,
                 snapshot_pages=snapshot_pages,
                 snapshot_meta=snapshot_meta,
@@ -322,6 +323,7 @@ def run_core_pipeline(
             write_text_flow_result(
                 text_flow_result, diagnostics.text_flow_dir,
                 include_markdown=keep_diagnostics, include_cross_page_details=keep_diagnostics,
+                compact_diagnostics=not keep_diagnostics,
             )
             progress("native_analysis_finished", "native_analysis")
             progress("evidence_started", "evidence")
@@ -343,6 +345,7 @@ def run_core_pipeline(
             del snapshot_meta, snapshot_pages, page_structure
             write_evidence_report(
                 evidence_report, observable.evidence.parent, include_markdown=keep_diagnostics,
+                compact=not keep_diagnostics,
             )
             check_execution_deadline(deadline)
             progress("evidence_completed", "quality")

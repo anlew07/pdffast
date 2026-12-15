@@ -33,13 +33,21 @@ checkout 根目录和 Provider 配置解析。
 uv sync --locked --extra dev --extra service
 ```
 
-使用主环境的 OCR 工具：
+使用 `configs/profiles/production.indra-triple.json` 直启时，主环境只需承担 RapidOCR。新建该环境可用
+
+```bash
+uv sync --locked --python 3.12 --extra runtime-rapidocr
+```
+
+这个选项包含 RapidOCR 和 ONNX Runtime。Indra 与 MinerU 仍需分别准备隔离环境和模型资产，RapidOCR 的模型也需通过下方的预检。依赖选项不会改变候选链或自动启用 Profile。
+
+主环境同时使用 RapidOCR 和 PaddleOCR 时，沿用原有组合
 
 ```bash
 uv sync --locked --extra dev --extra service --extra runtime-main
 ```
 
-开发和 OCR 共用 `.venv` 时，后续同步也要保留 `--extra runtime-main`，以免移除 RapidOCR 和 PaddleOCR。
+后续同步同一个 `.venv` 时保留所需的 OCR 选项，开发和 HTTP 服务分别追加 `--extra dev` 和 `--extra service`。精确同步会移除未选中的依赖。
 需要同时运行数据准备测试时，按[评测指南](PROVIDER_BENCHMARK_ZH.md)补装 PyMuPDF。
 已有环境可以用以下命令增量补齐依赖，并检查各 Provider 的实际可用状态。
 
@@ -96,6 +104,8 @@ Indra 和 MinerU 还声明 `model_asset_manifest`。在批准的模型版本安�
 ```
 
 常规预检验证身份与资产状态。正式发布验收使用 `--verify-assets` 重算冻结模型的摘要；`--probe` 额外调用 Provider 的依赖探测。真实推理验收另用代表性 PDF。
+
+解析首次调用 Indra 或 MinerU 时，由各自的 Worker 导入依赖并返回 `READY`，该进程在本次运行内复用。导入同时受预检、启动和整次解析的时限约束。收到 `READY` 后，推理使用剩余的解析预算和单次预测时限。独立部署预检和 RapidOCR 仍按原流程检查。继承这两个适配器的插件默认单独预检，避免漏掉插件新增的依赖。
 
 ## 4. Marker Worker HOME 隔离
 

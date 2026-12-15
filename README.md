@@ -81,7 +81,7 @@ curl -fsS -F 'file=@./document.pdf;type=application/pdf' \
 ## 配置解析工具
 
 - **配置已有工具。** 在 [`configs/providers.json`](configs/providers.json) 中管理 Provider、模型路径和运行环境。若要使用自己的配置文件，CLI 通过 `--provider-config` 指定，Python 通过 `provider_config_path` 指定。候选链通过 `provider_chain_overrides` 设置。
-- **准备运行环境。** RapidOCR 和 PaddleOCR 使用主环境，可通过 `uv sync --locked --extra runtime-main` 安装依赖。Docling、MinerU、Marker 和 Indra 使用独立 Worker 环境。模型资产按所用 Provider 单独准备；同时运行 HTTP 服务时，在同步命令中保留 `--extra service`。 [运行环境与模型](docs/PROVIDER_RUNTIME_ENVIRONMENTS.md)
+- **准备运行环境。** 使用 `production.indra-triple.json` 时，主环境可用 `uv sync --locked --python 3.12 --extra runtime-rapidocr`。需要同时使用 PaddleOCR 时选用 `--extra runtime-main`。Docling、MinerU、Marker 和 Indra 使用独立 Worker 环境。各工具的模型资产需单独准备，运行 HTTP 服务时在同步命令中保留 `--extra service`。 [运行环境与模型](docs/PROVIDER_RUNTIME_ENVIRONMENTS.md)
 - **接入新工具。** 实现 Adapter 和 Normalizer，在本地配置里注册插件，再把该 Provider 加入所需任务的候选链。 [插件接入](docs/PROVIDER_PLUGINS_ZH.md) · [配置目录](configs/README.md)
 
 复杂扫描件的识别质量取决于输入和所选模型。Audit 验收文档结构与输出边界；文字、表格和公式的准确率可以用带标注的样本单独评测。 [Provider 评测](docs/PROVIDER_BENCHMARK_ZH.md)

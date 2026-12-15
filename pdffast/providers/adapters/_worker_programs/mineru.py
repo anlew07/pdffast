@@ -6,8 +6,8 @@ import inspect
 import json
 import os
 import runpy
-import shutil
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -67,9 +67,11 @@ def parse_request(cmd, capture_supplemental):
     input_path = Path(str(cmd["input"]))
     raw_output_dir = Path(str(cmd["output_dir"]))
     output_root = raw_output_dir / "mineru_output"
-    if output_root.exists():
-        shutil.rmtree(output_root)
-    output_root.mkdir(parents=True, exist_ok=True)
+    try:
+        output_root.mkdir(parents=True)
+    except FileExistsError:
+        # 兼容独立调用时复用的输出目录，避免清除或误选前一次识别的文件。
+        output_root = Path(tempfile.mkdtemp(prefix="mineru_output-", dir=raw_output_dir))
 
     backend = str(cmd.get("backend") or "pipeline")
     parse_method = str(cmd.get("parse_method") or "ocr")

@@ -1275,6 +1275,7 @@ def write_text_flow_result(
     *,
     include_markdown: bool = True,
     include_cross_page_details: bool = True,
+    compact_diagnostics: bool = False,
 ) -> None:
     """保存文本流机器结果，按需写出跨页明细和 Markdown 视图。"""
     output_dir = Path(output_dir)
@@ -1292,12 +1293,15 @@ def write_text_flow_result(
     if not include_cross_page_details:
         del json_artifacts["cross_page_paragraphs.json"]
     for name, value in json_artifacts.items():
+        # normalized_text_flow.json 的原始字节参与最终文档的来源摘要。
+        compact = compact_diagnostics and name != "normalized_text_flow.json"
         with (output_dir / name).open("w", encoding="utf-8") as file:
             json.dump(
                 value,
                 file,
                 ensure_ascii=False,
-                indent=2,
+                indent=None if compact else 2,
+                separators=(",", ":") if compact else None,
             )
 
     if not include_markdown:

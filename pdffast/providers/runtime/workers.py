@@ -148,7 +148,7 @@ class JsonLineWorker:
         self._closed = False
         self._response_buffer = b""
 
-    def set_deadline(self, deadline: float) -> None:
+    def set_deadline(self, deadline: float | None) -> None:
         self._deadline = deadline
 
     def _drain_stderr(self, stream) -> None:
@@ -795,6 +795,7 @@ class IsolatedWorkerProvider:
     worker_program: Path | None = None
     dependency_probe_code = ""
     isolate_python = False
+    checks_dependencies_before_ready = False
 
     def __init__(
         self,
@@ -806,12 +807,19 @@ class IsolatedWorkerProvider:
         self.name = name
         self.config = dict(config)
         self._worker_factory = worker_factory or self._default_worker_factory
+        # 只有当前类显式声明 READY 覆盖依赖检查才合并启动。子类可能另有依赖。
+        self._probe_on_start = (
+            vars(type(self)).get("checks_dependencies_before_ready") is True
+            and worker_factory is None
+            and type(self).preflight is IsolatedWorkerProvider.preflight
+            and type(self).initialize is IsolatedWorkerProvider.initialize
+        )
         self._worker: WorkerProtocol | None = None
         self._started = False
         self._closed = False
         self._deadline: float | None = None
 
-    def set_deadline(self, deadline: float) -> None:
+    def set_deadline(self, deadline: float | None) -> None:
         """把同一个绝对截止时间传给已创建的 Worker。"""
         self._deadline = deadline
         if (setter := getattr(self._worker, "set_deadline", None)) is not None:
@@ -852,6 +860,20 @@ class IsolatedWorkerProvider:
         available, detail = self._get_worker().preflight()
         validate_asset_stat_snapshot(self.config)
         return ProviderPreflight(self.name, available, detail)
+
+    def preflight_for_execution(self) -> ProviderPreflight:
+        """仅在即将执行任务且 READY 已覆盖依赖检查时复用同一进程。"""
+        if not self._probe_on_start:
+            return self.preflight()
+        # initialize 同时核对资产和启动时限。预检时限只约束导入，不能缩短后续推理预算。
+        deadline = self._deadline
+        probe_end = time.monotonic() + float(self.config.get("preflight_timeout_seconds", 60))
+        self.set_deadline(probe_end if deadline is None else min(deadline, probe_end))
+        try:
+            self.initialize()
+        finally:
+            self.set_deadline(deadline)
+        return ProviderPreflight(self.name, True, "READY")
 
     def initialize(self) -> None:
         if not self._started:
@@ -897,6 +919,7 @@ class IsolatedWorkerProvider:
             page=task.metadata.get("page_number"),
             markdown=text,
         )
+        raw_refs = [str(value) for value in response.get("raw_refs") or []]
         return RawProviderResult(
             provider=self.name,
             task_id=task.task_id,
@@ -909,7 +932,8 @@ class IsolatedWorkerProvider:
                     "persistent_worker": True,
                     "worker_elapsed_seconds": response.get("elapsed_seconds"),
                 },
-                "raw_refs": [str(value) for value in response.get("raw_refs") or []],
+                "raw_refs": raw_refs,
+                "provider_raw_refs": raw_refs,
                 "worker_response": response,
             },
             markdown=text,

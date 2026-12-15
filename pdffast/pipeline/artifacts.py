@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 
@@ -57,7 +57,7 @@ class DiagnosticArtifactPaths:
 
 @dataclass(frozen=True)
 class ProviderArtifactPaths:
-    """补解析工具执行时落盘的证据。"""
+    """补解析工具的证据路径。raw_manifest 和 raw_result 供旧版平铺目录回放。"""
 
     execution_dir: Path
     raw_dir: Path
@@ -65,6 +65,21 @@ class ProviderArtifactPaths:
     selected_dir: Path
     selected_index: Path
     production_manifest: Path
+
+    @classmethod
+    def for_execution(cls, execution_dir: Path) -> ProviderArtifactPaths:
+        raw_dir = execution_dir / "provider_raw"
+        return cls(
+            execution_dir=execution_dir,
+            raw_dir=raw_dir,
+            raw_manifest=raw_dir / "runtime_manifest.json",
+            selected_dir=execution_dir / "selected_predictions",
+            selected_index=execution_dir / "selected_prediction_index.json",
+            production_manifest=execution_dir / "production_execution_manifest.json",
+        )
+
+    def attempt_dir(self, task_id: str, chain_index: int) -> Path:
+        return self.raw_dir / f"{task_id}.attempt-{chain_index}"
 
     def raw_result(self, task_id: str) -> Path:
         return self.raw_dir / f"{task_id}.json"
@@ -172,12 +187,9 @@ class ArtifactPaths:
 
     @property
     def providers(self) -> ProviderArtifactPaths:
-        execution_dir = self.production_manifest.parent
-        raw_dir = execution_dir / "provider_raw"
-        return ProviderArtifactPaths(
-            execution_dir=execution_dir,
-            raw_dir=raw_dir,
-            raw_manifest=raw_dir / "runtime_manifest.json",
+        # 独立回放可以从历史目录读取选中结果，同时把新文档写到当前运行目录。
+        return replace(
+            ProviderArtifactPaths.for_execution(self.production_manifest.parent),
             selected_dir=self.selected_predictions_dir,
             selected_index=self.selected_prediction_index,
             production_manifest=self.production_manifest,
@@ -190,6 +202,7 @@ class ArtifactPaths:
         if resolved == Path(resolved.anchor):
             raise ValueError("run_dir must not be the filesystem root")
 
+        providers = ProviderArtifactPaths.for_execution(run_dir / "09_8_production_fallback")
         return cls(
             profile=run_dir / "01_stage1/page_profile.json",
             snapshot=run_dir / "01_stage1/page_snapshot.jsonl",
@@ -206,16 +219,9 @@ class ArtifactPaths:
             runtime_policy=(
                 run_dir / "09_6_3_runtime_policy/runtime_escalation_policy.json"
             ),
-            production_manifest=(
-                run_dir
-                / "09_8_production_fallback/production_execution_manifest.json"
-            ),
-            selected_prediction_index=(
-                run_dir / "09_8_production_fallback/selected_prediction_index.json"
-            ),
-            selected_predictions_dir=(
-                run_dir / "09_8_production_fallback/selected_predictions"
-            ),
+            production_manifest=providers.production_manifest,
+            selected_prediction_index=providers.selected_index,
+            selected_predictions_dir=providers.selected_dir,
             canonical_document=run_dir / "10_1_canonical/canonical_document.json",
             render_manifest=run_dir / "10_2_llm_ready/render_manifest.json",
             llm_ready=run_dir / "10_2_llm_ready/llm_ready.md",

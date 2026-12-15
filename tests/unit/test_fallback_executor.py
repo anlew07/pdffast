@@ -1,5 +1,6 @@
 from pathlib import Path
 import json
+import sys
 
 import pytest
 
@@ -77,6 +78,202 @@ def _task(task_id: str, chain: list[str], *, terminal: bool = False) -> dict:
     if terminal:
         task["terminal_fallback"] = {"action": "PRESERVE_SOURCE_REGION_UNRESOLVED"}
     return task
+
+
+@pytest.mark.parametrize("engine", ["indra", "mineru"])
+def test_worker_imports_once_for_two_tasks_but_deployment_can_probe_separately(tmp_path, engine):
+    from pdffast.fallback.policy import ProviderExecutionPlan
+    from pdffast.providers.indra import IndraProvider
+    from pdffast.providers.mineru import MinerUProvider
+    from pdffast.providers.registry import ProviderRegistry
+
+    name = f"{engine}_local"
+    kind = f"{engine}_worker"
+    provider_type = IndraProvider if engine == "indra" else MinerUProvider
+    config = {"python_executable": sys.executable, "kind": kind, "runtime_enabled": True}
+    launches = tmp_path / "imports"
+    record_import = (
+        "import os\n"
+        f"with open({str(launches)!r}, 'a') as f: print(os.getpid(), file=f)\n"
+    )
+    worker_file = tmp_path / "worker.py"
+    worker_file.write_text(record_import + """
+import json, sys
+from pathlib import Path
+print(json.dumps({"status": "READY"}))
+for line in sys.stdin:
+    cmd = json.loads(line)
+    if cmd["op"] == "close":
+        print(json.dumps({"status": "BYE"}))
+        break
+    out = Path(__file__).with_name(cmd["task_id"] + ".md")
+    out.write_text(cmd["task_id"])
+    print(json.dumps({"status": "SUCCESS", "markdown_path": str(out)}))
+""")
+
+    def factory(name, config):
+        provider = provider_type(name, config)
+        provider.dependency_probe_code = record_import
+        provider.worker_program = worker_file
+        return provider
+
+    probe = factory(name, config)
+    try:
+        assert probe.preflight().available
+    finally:
+        probe.close()
+    assert len(launches.read_text().splitlines()) == 1
+
+    plugins = json.loads(Path("configs/providers.json").read_text())["plugins"]
+    result = execute_provider_plan(
+        execution_plan=ProviderExecutionPlan({"tasks": [_task(t, [name]) for t in ("one", "two")]}),
+        provider_configs={name: config},
+        registry=ProviderRegistry(factories={kind: factory}, plugins=plugins),
+        locked_routes={"REGION_MULTIMODAL_PARSE": [name]},
+        normalizer=lambda raw, task, **kwargs: _canonical(raw.task_id, raw.provider, raw.markdown),
+        output_dir=tmp_path,
+    )
+    assert [p["selected_canonical"]["text"]["content"] for p in result.selected_predictions] == ["one", "two"]
+    assert len(launches.read_text().splitlines()) == 2  # one explicit check and one execution
+
+
+def test_combined_import_and_startup_respects_shorter_preflight_budget(tmp_path):
+    from pdffast.fallback.policy import ProviderExecutionPlan
+    from pdffast.providers.mineru import MinerUProvider
+
+    name = "mineru_local"
+    config = {"kind": "mineru_worker", "runtime_enabled": True, "python_executable": sys.executable,
+              "preflight_timeout_seconds": 0.25, "worker_init_timeout_seconds": 5}
+    provider = MinerUProvider(name, config)
+    provider.dependency_probe_code = "pass"
+    program = tmp_path / "slow_worker.py"
+    program.write_text('import time\ntime.sleep(0.8)\nprint(\'{"status": "INIT_FAILED"}\')\n')
+    provider.worker_program = program
+    with pytest.raises(TimeoutError):
+        execute_provider_plan(
+            execution_plan=ProviderExecutionPlan({"tasks": [_task("one", [name])]}),
+            provider_configs={name: config},
+            registry=FakeRegistry({name: provider}),
+            locked_routes={"REGION_MULTIMODAL_PARSE": [name]},
+            normalizer=lambda *args, **kwargs: pytest.fail("unexpected inference"),
+            output_dir=tmp_path,
+        )
+    assert provider._worker._process is None
+
+
+def test_subclass_dependency_probe_runs_even_if_builtin_worker_would_be_ready(tmp_path):
+    from pdffast.providers.mineru import MinerUProvider
+
+    class CustomMinerU(MinerUProvider):
+        dependency_probe_code = "raise SystemExit('plugin dependency missing')"
+
+    program = tmp_path / "ready.py"
+    program.write_text('print(\'{"status":"READY"}\')\ninput()\nprint(\'{"status":"BYE"}\')\n')
+    provider = CustomMinerU("custom", {"python_executable": sys.executable})
+    provider.worker_program = program
+    try:
+        result = provider.preflight_for_execution()
+        assert not result.available
+        assert "plugin dependency missing" in result.detail
+    finally:
+        provider.close()
+
+
+def test_worker_start_does_not_skip_a_plugins_additional_preflight(tmp_path):
+    from pdffast.fallback.policy import ProviderExecutionPlan
+    from pdffast.providers.mineru import MinerUProvider
+
+    class CustomMinerU(MinerUProvider):
+        def preflight(self):
+            return ProviderPreflight(self.name, False, "additional check failed")
+
+        def initialize(self):
+            pytest.fail("the worker must not start after a failed preflight")
+
+    name = "mineru_local"
+    config = {"kind": "mineru_worker", "runtime_enabled": True}
+    with pytest.raises(RuntimeError, match="additional check failed"):
+        execute_provider_plan(
+            execution_plan=ProviderExecutionPlan({"tasks": [_task("one", [name])]}),
+            provider_configs={name: config},
+            registry=FakeRegistry({name: CustomMinerU(name, config)}),
+            locked_routes={"REGION_MULTIMODAL_PARSE": [name]},
+            normalizer=lambda *args, **kwargs: pytest.fail("unexpected inference"),
+            output_dir=tmp_path,
+        )
+
+
+@pytest.mark.parametrize("needs_last_fallback", [False, True])
+def test_release_only_when_no_task_can_still_reach_the_provider(tmp_path, needs_last_fallback):
+    from pdffast.fallback.policy import ProviderExecutionPlan
+
+    first, layout, text = "docling_local", "mineru_local", "rapidocr_ch_light"
+    tasks = [_task("page", [first, layout, text]), _task("inline", [first, text, layout])]
+    events = []
+
+    class Tracked(FakeProvider):
+        def initialize(self):
+            events.append(("open", self.name))
+            super().initialize()
+
+        def execute(self, task):
+            assert self.initialized == 1 and not self.closed
+            events.append((task.task_id, self.name))
+            return super().execute(task)
+
+        def close(self):
+            super().close()
+            events.append(("close", self.name))
+
+    providers = {
+        first: Tracked(first, {key: _canonical(key, first, "") for key in ("page", "inline")}),
+        layout: Tracked(layout, {key: _canonical(key, layout, "表格") for key in ("page", "inline")}),
+        text: Tracked(text, {"inline": _canonical("inline", text, "" if needs_last_fallback else "正文")}),
+    }
+    result = execute_provider_plan(
+        execution_plan=ProviderExecutionPlan({"tasks": tasks}),
+        provider_configs={
+            first: {"kind": "docling_worker", "runtime_enabled": True},
+            layout: {"kind": "mineru_worker", "runtime_enabled": True},
+            text: {"kind": "rapidocr", "runtime_enabled": True},
+        },
+        registry=FakeRegistry(providers), normalizer=lambda raw, task, **kwargs: raw.payload,
+        output_dir=tmp_path,
+    )
+    assert events.index(("close", first)) < events.index(("open", layout))
+    assert events.index(("close", layout)) > events.index(("inline", text))
+    if needs_last_fallback:
+        assert events.index(("close", text)) < events.index(("inline", layout))
+    assert all(p.initialized == p.closed == 1 for p in providers.values())
+    assert [p["selected_provider"] for p in result.selected_predictions] == [
+        layout, layout if needs_last_fallback else text,
+    ]
+
+
+def test_early_cleanup_failure_closes_other_active_providers_once(tmp_path):
+    from pdffast.fallback.policy import ProviderExecutionPlan
+
+    layout, text = "mineru_local", "rapidocr_ch_light"
+    tasks = [_task("one", [layout]), _task("two", [text, layout])]
+
+    class BrokenClose(FakeProvider):
+        def close(self):
+            super().close()
+            raise RuntimeError("unable to close text")
+
+    first = FakeProvider(layout, {"one": _canonical("one", layout, "正文")})
+    second = BrokenClose(text, {"two": _canonical("two", text, "")})
+    with pytest.raises(RuntimeError, match="unable to close text"):
+        execute_provider_plan(
+            execution_plan=ProviderExecutionPlan({"tasks": tasks}),
+            provider_configs={layout: {"kind": "mineru_worker", "runtime_enabled": True},
+                              text: {"kind": "rapidocr", "runtime_enabled": True}},
+            registry=FakeRegistry({layout: first, text: second}),
+            normalizer=lambda raw, task, **kwargs: raw.payload, output_dir=tmp_path,
+        )
+    assert first.calls == ["one"]
+    assert first.closed == second.closed == 1
+    assert not (tmp_path / "production_execution_manifest.json").exists()
 
 
 def test_executor_accepts_and_escalates_by_wave(tmp_path: Path) -> None:

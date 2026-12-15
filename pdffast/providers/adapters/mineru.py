@@ -21,6 +21,7 @@ class MinerUProvider(IsolatedWorkerProvider):
     default_python = ".venv-mineru/bin/python"
     result_path_key = "markdown_path"
     worker_program = WORKER_PROGRAM
+    checks_dependencies_before_ready = True
     dependency_probe_code = "import torch; import torchvision; from mineru.cli.common import do_parse, read_fn; from mineru.backend.pipeline.pipeline_analyze import doc_analyze_streaming; print('mineru=ok')"
 
     def __init__(self, name: str, config: dict[str, Any], **kwargs: Any) -> None:

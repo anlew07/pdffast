@@ -18,6 +18,7 @@ class IndraProvider(IsolatedWorkerProvider):
     default_python = "runtimes/indra/.venv/bin/python"
     result_path_key = "markdown_path"
     worker_program = WORKER_PROGRAM
+    checks_dependencies_before_ready = True
     dependency_probe_code = (
         "import indra_ocr; print('indra-ocr=' + indra_ocr.__version__)"
     )

@@ -104,6 +104,7 @@ def test_missing_markdown_still_raises_with_output_file_diagnostic(tmp_path, mon
     root = tmp_path / "mineru_output"
     input_pdf = tmp_path / "paper.pdf"
     input_pdf.write_bytes(b"pdf")
+    previous = _write(root / "paper.md", "previous result")
     _write(root / "paper_middle.json", "{}")
 
     def do_parse(**kwargs):
@@ -128,3 +129,4 @@ def test_missing_markdown_still_raises_with_output_file_diagnostic(tmp_path, mon
             capture_supplemental,
         )
     assert "paper_middle.json" in str(error.value)
+    assert previous.read_text() == "previous result"

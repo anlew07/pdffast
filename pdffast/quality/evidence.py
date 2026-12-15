@@ -65,7 +65,7 @@ def build_manifest(
     reading: dict[str, Any],
     paragraphs: dict[str, Any],
     normalized: dict[str, Any],
-    input_paths: dict[str, str],
+    input_paths: dict[str, str | None],
 ) -> dict[str, Any]:
     source_file, page_count = validate_inputs(
         snapshot_meta,
@@ -379,7 +379,7 @@ def create_evidence_report(
 
     input_paths = {
         "stage1_profile": str(profile_path),
-        "stage1_snapshot": str(snapshot_path),
+        "stage1_snapshot": None if profile.get("snapshot_file", "") is None else str(snapshot_path),
         "stage3_alignment": str(alignment_path),
         "stage4_structure": str(structure_path),
         "stage5_result": str(stage5_path),
@@ -405,12 +405,17 @@ def create_evidence_report(
     return EvidenceReport(manifest)
 
 
-def write_evidence_report(report: EvidenceReport, output_dir: Path, *, include_markdown: bool = True) -> None:
+def write_evidence_report(
+    report: EvidenceReport, output_dir: Path, *, include_markdown: bool = True, compact: bool = False,
+) -> None:
     """写出机器 JSON，并按需生成 Markdown 诊断报告。"""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "evidence_manifest.json").write_text(
-        json.dumps(report.data, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(
+            report.data, ensure_ascii=False, indent=None if compact else 2,
+            separators=(",", ":") if compact else None,
+        ) + "\n",
         encoding="utf-8",
     )
     if include_markdown:

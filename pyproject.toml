@@ -21,9 +21,13 @@ service = [
     "python-multipart>=0.0.20",
 ]
 
-runtime-main = [
+runtime-rapidocr = [
   "rapidocr==3.9.2",
   "onnxruntime==1.30.0",
+]
+
+runtime-main = [
+  "pdffast[runtime-rapidocr]",
   "paddleocr==3.6.0",
   "paddlepaddle==3.2.1",
   "paddlex==3.6.1",

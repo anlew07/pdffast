@@ -1,6 +1,7 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+import tomllib
 
 import pytest
 
@@ -28,6 +29,17 @@ import pytest
 )
 def test_production_config_checksum(path: str, expected: str) -> None:
     assert sha256(Path(path).read_bytes()).hexdigest() == expected
+
+
+def test_locked_runtime_extras_preserve_full_and_rapidocr_only_installs() -> None:
+    lock = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))
+    project = next(package for package in lock["package"] if package["name"] == "pdffast")
+    groups = project["optional-dependencies"]
+    rapidocr = {dep["name"] for dep in groups["runtime-rapidocr"]}
+    assert rapidocr == {"rapidocr", "onnxruntime"}
+    assert {dep["name"] for dep in groups["runtime-main"]} == rapidocr | {
+        "paddleocr", "paddlepaddle", "paddlex",
+    }
 
 
 def test_provider_registry_contains_exact_approved_scope() -> None:

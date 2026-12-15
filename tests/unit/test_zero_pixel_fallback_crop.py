@@ -8,15 +8,18 @@ from __future__ import annotations
 from pathlib import Path
 
 import pdfplumber
+from pdfplumber import display
 import pytest
 from PIL import Image
 
 from pdffast.fallback.planner import (
+    FallbackPlan,
     TASK_INLINE_CONTEXT_FALLBACK,
     TASK_PAGE_FALLBACK,
     TASK_REGION_FALLBACK,
     create_fallback_plan,
     discard_task_inputs,
+    open_task_input_renderer,
     raster_safe_region_bbox,
     render_task_inputs,
 )
@@ -56,6 +59,58 @@ def task(kind: str, id: str, box: dict | None = None) -> dict:
         "source_id": id,
         "source_bbox": box,
     }
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["eager", "dispatch"])
+def test_repeated_crops_render_each_page_once_and_match_uncached_pixels(tmp_path, monkeypatch, deferred):
+    import pypdfium2 as pdfium
+    from test_native_only_provider_plan import native_pdf
+
+    pdf = tmp_path / "two-pages.pdf"
+    with pdfium.PdfDocument(native_pdf()) as doc:
+        second = doc[1]
+        second.set_cropbox(10, 10, 580, 810)
+        second.set_rotation(90)
+        doc.save(pdf)
+
+    tasks, expected = [], []
+    with pdfplumber.open(pdf) as source:
+        for page in source.pages:
+            for kind, box in (
+                (TASK_REGION_FALLBACK, (21.5, 32.25, 400, 180)),
+                (TASK_INLINE_CONTEXT_FALLBACK, (105, 55.5, 488, 254.75)),
+            ):
+                # Compare against pdfplumber's original per-region rendering, including CropBox and rotation.
+                crop = page.crop(box, strict=False).to_image(resolution=144).original
+                expected.append((crop.size, crop.tobytes()))
+                name = f"input-{len(tasks)}"
+                current = task(kind, name, dict(zip(("x0", "top", "x1", "bottom"), box)))
+                tasks.append(dict(current, page_number=page.page_number, input_image=str(tmp_path / f"{name}.png")))
+
+    renders = []
+    original = display.get_page_image
+
+    def count_render(*args, **kwargs):
+        image = original(*args, **kwargs)
+        renders.append(image.size)
+        return image
+
+    monkeypatch.setattr(display, "get_page_image", count_render)
+    if deferred:
+        plan = FallbackPlan({"tasks": tasks, "summary": {"rendered_input_count": 0}})
+        with open_task_input_renderer(plan, pdf, page_dpi=200, region_dpi=144) as render:
+            assert renders == []
+            for current in tasks:
+                render(current["task_id"])
+        assert plan.data["summary"]["rendered_input_count"] == 4
+    else:
+        render_task_inputs(pdf, tasks, tmp_path, page_dpi=200, region_dpi=144)
+
+    for current, pixels in zip(tasks, expected):
+        with Image.open(current["input_image"]) as saved:
+            assert (saved.size, saved.tobytes()) == pixels
+        assert current["render"]["raster_bbox"] == current["source_bbox"]
+    assert len(renders) == 2
 
 
 def test_real_pdf_tiny_region_and_inline_context_render_nonempty_pngs(tmp_path):

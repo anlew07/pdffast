@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unicodedata
+from contextlib import nullcontext
 from pathlib import Path
 from statistics import mean, median
 from typing import Any, Callable
@@ -2183,35 +2184,19 @@ def profile_page_evidence(
 
 def scan_and_profile_pdf(
     pdf_path: Path,
-    snapshot_output: Path,
+    snapshot_output: Path | None,
     table_mode: str,
     snapshot_pages: dict[int, dict[str, Any]] | None = None,
     snapshot_meta: dict[str, Any] | None = None,
     check_budget: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
-    """
-    单次打开 PDF、单次 page loop：
+    """逐页提取证据，供后续阶段直接使用。仅在指定路径时保存诊断快照。"""
+    pages: list[dict[str, Any]] = []
+    if snapshot_output is not None:
+        snapshot_output.parent.mkdir(parents=True, exist_ok=True)
 
-    1. 保存 Raw Evidence JSONL
-    2. 同时计算 Page Profile
-
-    snapshot_pages 可选地收集同一批 page evidence，供 Section Discovery 直接使用。
-    其他后续阶段仍可读取原有产物，不会重复解析 PDF。
-    """
-    pages: list[
-        dict[str, Any]
-    ] = []
-
-    snapshot_output.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    with pdfplumber.open(
-        pdf_path
-    ) as pdf, snapshot_output.open(
-        "w",
-        encoding="utf-8",
+    with pdfplumber.open(pdf_path) as pdf, (
+        snapshot_output.open("w", encoding="utf-8") if snapshot_output is not None else nullcontext()
     ) as snapshot_file:
 
         page_count = len(
@@ -2277,51 +2262,19 @@ def scan_and_profile_pdf(
         if snapshot_meta is not None:
             snapshot_meta.update(meta)
 
-        snapshot_file.write(
-            json.dumps(
-                meta,
-                ensure_ascii=False,
-                separators=(
-                    ",",
-                    ":",
-                ),
-            )
-            + "\n"
-        )
+        if snapshot_file is not None:
+            snapshot_file.write(json.dumps(meta, ensure_ascii=False, separators=(",", ":")) + "\n")
 
         for page in pdf.pages:
             check_budget()
-            evidence = (
-                capture_page_evidence(
-                    page=
-                        page,
-
-                    table_mode=
-                        table_mode,
-                )
-            )
-
-            profile = (
-                profile_page_evidence(
-                    evidence
-                )
-            )
-
-            pages.append(
-                profile
-            )
-
-            snapshot_file.write(
-                json.dumps(
-                    evidence,
-                    ensure_ascii=False,
-                    separators=(
-                        ",",
-                        ":",
-                    ),
-                )
-                + "\n"
-            )
+            try:
+                evidence = capture_page_evidence(page=page, table_mode=table_mode)
+            finally:
+                # 证据已脱离 Page。及时释放 pdfplumber 缓存的版面和文字对象。
+                page.close()
+            pages.append(profile_page_evidence(evidence))
+            if snapshot_file is not None:
+                snapshot_file.write(json.dumps(evidence, ensure_ascii=False, separators=(",", ":")) + "\n")
             if snapshot_pages is not None:
                 snapshot_pages[int(evidence["page_number"])] = evidence
 
@@ -2343,10 +2296,7 @@ def scan_and_profile_pdf(
                 pages
             ),
 
-        "snapshot_file":
-            str(
-                snapshot_output
-            ),
+        "snapshot_file": str(snapshot_output) if snapshot_output is not None else None,
 
         "table_mode":
             table_mode,
@@ -2597,16 +2547,16 @@ def run_profiler(
     pdf_path: Path,
     profile_output: Path,
     snapshot_output: Path,
+    write_snapshot: bool = True,
     table_mode: str = "auto",
     snapshot_pages: dict[int, dict[str, Any]] | None = None,
     snapshot_meta: dict[str, Any] | None = None,
     check_budget: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
-    """生成生产环境使用的页面概况和原始证据快照。"""
+    """生成页面概况，默认同时写出原始证据快照。"""
 
     pdf_path = Path(pdf_path)
     profile_output = Path(profile_output)
-    snapshot_output = Path(snapshot_output)
 
     if not pdf_path.exists():
         raise FileNotFoundError(f"PDF 不存在: {pdf_path}")
@@ -2617,7 +2567,7 @@ def run_profiler(
 
     result = scan_and_profile_pdf(
         pdf_path=pdf_path,
-        snapshot_output=snapshot_output,
+        snapshot_output=Path(snapshot_output) if write_snapshot else None,
         table_mode=table_mode,
         snapshot_pages=snapshot_pages,
         snapshot_meta=snapshot_meta,

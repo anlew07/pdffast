@@ -7,7 +7,7 @@ import json
 import logging
 import math
 from collections import Counter
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import mkdtemp
@@ -253,10 +253,53 @@ def _task_input_path(root: Path, task: dict[str, Any]) -> Path:
     return root / _INPUT_SUBDIRECTORIES[kind] / f"p{page_number:04d}_{name}.png"
 
 
-def _rasterize_task(page, task: dict[str, Any], path: Path, page_dpi: int, region_dpi: int) -> None:
+class _RegionRasterCache:
+    """一次执行内最多保留一页的原始像素，所有区域共用同一 DPI。"""
+
+    def __init__(self, tasks: list[dict[str, Any]], dpi: int):
+        self.dpi = dpi
+        self._remaining = Counter(
+            task["page_number"] for task in tasks if task["task_type"] != TASK_PAGE_FALLBACK
+        )
+        self._page = None
+        self._original = None
+
+    def close(self) -> None:
+        if self._original is not None:
+            self._original.close()
+            self._original = None
+            self._page = None
+
+    def finish_crop(self, page_number: int) -> None:
+        self._remaining[page_number] -= 1
+        if self._remaining[page_number] == 0:
+            self.close()
+
+    def crop(self, page, clip):
+        from pdfplumber import display
+
+        cropped = page.crop(clip, strict=False)
+        if self._page is not page:
+            self.close()
+            if self._remaining[page.page_number] <= 1:
+                return cropped.to_image(resolution=self.dpi).original
+            # 复用 pdfplumber 裁剪前的底图。坐标投影、旋转和 CropBox 仍由 PageImage 处理。
+            self._original = display.get_page_image(
+                stream=page.pdf.stream,
+                path=page.pdf.path,
+                page_ix=page.page_number - 1,
+                resolution=self.dpi,
+                password=page.pdf.password,
+            )
+            self._page = page
+        return display.PageImage(cropped, original=self._original, resolution=self.dpi).original
+
+
+def _rasterize_task(page, task: dict[str, Any], path: Path, page_dpi: int, regions: _RegionRasterCache) -> None:
     whole_page = task["task_type"] == TASK_PAGE_FALLBACK
-    dpi = page_dpi if whole_page else region_dpi
+    dpi = page_dpi if whole_page else regions.dpi
     if whole_page:
+        regions.close()
         clip = page.bbox
         image = page.to_image(resolution=dpi).original
     else:
@@ -264,7 +307,7 @@ def _rasterize_task(page, task: dict[str, Any], path: Path, page_dpi: int, regio
         if not isinstance(bbox, dict):
             raise ValueError(f"任务缺少 bbox：{task['task_id']}")
         clip = raster_safe_region_bbox(bbox, page.bbox, dpi, task_id=str(task["task_id"]))
-        image = page.crop(clip, strict=False).to_image(resolution=dpi).original
+        image = regions.crop(page, clip)
 
     if image.width <= 0 or image.height <= 0:
         raise ValueError(
@@ -276,6 +319,7 @@ def _rasterize_task(page, task: dict[str, Any], path: Path, page_dpi: int, regio
     task["input_image"] = str(path)
     task["render"] = {"renderer": "pdfplumber", "dpi": dpi}
     if not whole_page:
+        regions.finish_crop(page.page_number)
         # 单独记录实际栅格范围，保留原始区域坐标。
         task["render"]["raster_bbox"] = dict(zip(("x0", "top", "x1", "bottom"), clip))
         task["render"]["raster_bbox_adjusted"] = clip != bbox_to_tuple(bbox)
@@ -291,12 +335,12 @@ def render_task_inputs(
     inputs_dir: Path | None = None,
 ) -> None:
     root = inputs_dir if inputs_dir is not None else out_dir / "inputs"
-    with pdfplumber.open(str(pdf_path)) as pdf:
+    with pdfplumber.open(str(pdf_path)) as pdf, closing(_RegionRasterCache(tasks, region_dpi)) as regions:
         if len(pdf.pages) < max((task["page_number"] for task in tasks), default=0):
             raise ValueError("PDF 页数小于任务最大页码")
         for task in sorted(tasks, key=lambda item: item["page_number"]):
             page = pdf.pages[task["page_number"] - 1]
-            _rasterize_task(page, task, _task_input_path(root, task), page_dpi, region_dpi)
+            _rasterize_task(page, task, _task_input_path(root, task), page_dpi, regions)
 
 
 @contextmanager
@@ -305,7 +349,7 @@ def open_task_input_renderer(
 ) -> Iterator[Callable[[str], None]]:
     """按派发顺序生成任务图，整轮执行只打开一次 PDF。"""
     tasks = {task["task_id"]: task for task in plan.data["tasks"]}
-    with ExitStack() as resources:
+    with ExitStack() as resources, closing(_RegionRasterCache(plan.data["tasks"], region_dpi)) as regions:
         pdf = None
 
         def materialize(task_id: str) -> None:
@@ -316,7 +360,7 @@ def open_task_input_renderer(
             page_number = task["page_number"]
             if not 1 <= page_number <= len(pdf.pages):
                 raise ValueError(f"{task_id}: 任务页码超出 PDF 范围：{page_number}")
-            _rasterize_task(pdf.pages[page_number - 1], task, Path(task["input_image"]), page_dpi, region_dpi)
+            _rasterize_task(pdf.pages[page_number - 1], task, Path(task["input_image"]), page_dpi, regions)
             plan.data["summary"]["rendered_input_count"] += 1
 
         yield materialize

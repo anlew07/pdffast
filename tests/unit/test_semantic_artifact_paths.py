@@ -1,6 +1,6 @@
 """Semantic path names retain the existing on-disk and public path contract."""
 
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 
 from pdffast.pipeline.artifacts import ArtifactPaths
@@ -49,10 +49,21 @@ def test_provider_dynamic_paths_keep_one_physical_artifact(tmp_path: Path) -> No
     assert paths.providers.raw_dir == execution / "provider_raw"
     assert paths.providers.raw_manifest == execution / "provider_raw/runtime_manifest.json"
     assert paths.providers.raw_result("task_001") == execution / "provider_raw/task_001.json"
+    assert paths.providers.attempt_dir("task_001", 1) == execution / "provider_raw/task_001.attempt-1"
     selected = execution / "selected_predictions/task_001.json"
     assert paths.providers.selected_prediction("task_001") == selected
     # Normalized attempts live inside the selected wrapper, not in a second file.
     assert paths.providers.normalized_prediction("task_001") == selected
+
+
+def test_replay_uses_explicit_prediction_paths_in_a_different_run(tmp_path: Path) -> None:
+    paths = replace(
+        ArtifactPaths.for_run(tmp_path / "current"),
+        selected_predictions_dir=tmp_path / "archived/selections",
+        selected_prediction_index=tmp_path / "archived/index.json",
+    )
+    assert paths.providers.selected_dir == paths.selected_predictions_dir
+    assert paths.providers.selected_index == paths.selected_prediction_index
 
 
 def test_semantic_groups_do_not_change_full_mode_legacy_artifact_keys(tmp_path: Path) -> None:

@@ -12,7 +12,11 @@
 
 ## Provider 执行
 
-执行器按候选链进行确定性升级波次，同一运行内复用已初始化的 Provider，并在 `finally` 中尝试关闭已创建的实例。生产闭包验证会在 Provider 实际创建前检查配置的启用状态和可解析性。
+执行器按各任务的候选链分轮派发，首次调用时初始化 Provider。开始前会检查配置和候选链，并统计每个 Provider 在所有任务中还可能被调用的次数。一次尝试结束后扣除当前候选，结果被采用时一并扣除该任务后续的候选。
+
+每轮结束后，执行器关闭剩余次数为零的 Provider。只要某个未完成任务仍可能用到它，就会保留实例供后续轮次复用。取消、超时或执行异常时，执行器仍会尝试关闭全部剩余实例。只有选中结果、终态保留和任务失败会增加已完成计数，回退重试不重复计数。
+
+各次尝试的原始文件和清单独立存放，参见[补识别回放说明](OUTPUT_MODES_ZH.md#回放一次补识别尝试)。
 
 未显式指定锁定 Profile 时，默认冻结候选链仍由既有六个内置 Provider 及候选顺序控制。Indra 通过 `plugins` 显式注册，但不在默认冻结候选链中；只有在 `provider_chain_overrides` 或锁定 Profile 中被明确选入后才会参与执行。当前 `configs/profiles/production.indra-triple.json` 是显式锁定的 Indra + RapidOCR + MinerU 候选组合，不等于默认 Provider 集合，也不代表已经完成正式生产发布。扩展 Provider 必须显式注册其 Adapter/Normalizer。详见 [插件接入说明](PROVIDER_PLUGINS_ZH.md)。
 
