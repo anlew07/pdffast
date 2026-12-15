@@ -13,6 +13,7 @@ from pdffast.native.tables import run_table_recovery
 from pdffast.native.text_flow import create_text_flow_result, write_text_flow_result
 from pdffast.quality.evidence import create_evidence_report, write_evidence_report
 from pdffast.quality.gate import evaluate_evidence_report, write_quality_report
+from tools.migration.native_reference import load_native_reference
 
 
 pytestmark = pytest.mark.migration
@@ -69,12 +70,11 @@ def test_real_pdf_generic_sections_and_accounting(tmp_path: Path, case_id: str) 
     assert (quality_dir / "quality_gate.json").is_file()
 
     if reference_root:
-        historical = Path(reference_root) / "outputs/pipeline_runs" / f"{case_id}_final_bench_v1"
-        old_flow = json.loads((historical / "06_stage6/normalized_text_flow.json").read_text())
+        source, old_flow, old_evidence = load_native_reference(Path(reference_root).resolve(), pdf, tmp_path)
+        print(f"{case_id} V2 reference: {source}")
         assert [record.get("text") for record in flow.normalized_flow["records"]] == [
             record.get("text") for record in old_flow["records"]
         ]
-        old_evidence = json.loads((historical / "07_stage7/evidence_manifest.json").read_text())
         for key in (
             "valid_raw_word_count", "accounted_word_count", "accounted_table_word_count",
             "unaccounted_native_word_count",
