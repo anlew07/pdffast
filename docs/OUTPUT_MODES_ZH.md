@@ -91,3 +91,17 @@ print(result.artifacts["pipeline_log"])
 
 日常生产建议使用 `minimal`；需要持续收集内部日志路径时使用 `diagnostic`；只有排查解析逻辑
 或执行 reference-bound 回归时才使用 `full`。
+
+## 旧 HTTP 任务的重复快照
+
+历史维护工具只从指定的服务输出目录扫描 `api_<32 位小写十六进制>` 子目录。服务和解析流程均不会自动运行这个工具。先预览候选任务与重复字节数。
+
+```bash
+.venv/bin/python -m scripts.compact_service_artifacts outputs/service
+```
+
+默认保留最近修改的 5 个任务，只检查至少 30 天前发布的旧版 `minimal` 结果。可用 `--keep-latest` 和 `--older-than-days` 调整。目录含 `.keep` 或 `.lock` 时保留。脚本要求输入读取完成、公开路径与运行目录匹配、渲染和审计通过、执行成功且没有失败或终止保留任务。无法验证、含版本化回执、诊断模式和完整模式的任务均跳过。
+
+只有添加 `--apply` 才会尝试写入。请在目录无其他写入者时使用。工具逐字节核对旧的规范文档、Markdown 和审计快照与 `result/` 的对应文件。它在同一目录中创建独立的写时复制副本，复核内容后原子替换旧快照，保留路径。公开文件、OCR 原始输出、选中结果、图片和证据清单保持原样。处理对象排除软链接、多重硬链接以及跨目录引用。
+
+macOS 使用 `clonefile`，Linux 使用 `cp --reflink=always`。文件系统不支持时报告错误，保留原文件。`candidate_bytes` 反映内容相同的逻辑字节数。已经共享存储的文件仍可能计入，实际节省量需要从卷的空间变化判断。
