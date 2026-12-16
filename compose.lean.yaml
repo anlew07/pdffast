@@ -1,0 +1,36 @@
+# docker compose -f compose.yaml -f compose.lean.yaml up --build
+services:
+  pdffast:
+    build:
+      target: lean
+    volumes:
+      - type: bind
+        source: ./runtimes/indra/install_manifest.json
+        target: /opt/pdffast-assets/indra_install.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./runtimes/indra/models/indra-ocr
+        target: /app/runtimes/indra/models/indra-ocr
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./runtimes/mineru/model_assets_manifest.json
+        target: /opt/pdffast-assets/mineru_assets.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/mineru.json
+        target: /opt/pdffast-assets/mineru.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.cache/huggingface/hub/models--opendatalab--PDF-Extract-Kit-1.0
+        target: /root/.cache/huggingface/hub/models--opendatalab--PDF-Extract-Kit-1.0
+        read_only: true
+        bind:
+          create_host_path: false

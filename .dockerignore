@@ -23,6 +23,11 @@ __pycache__/
 runtimes/mineru/.venv/
 runtimes/marker/.venv/
 runtimes/docling/.venv/
+runtimes/indra/
+runtimes/*/model_assets_manifest.json
+runtimes/*/outputs/
+**/.venv/
+**/__pycache__/
 
 
 # ============================================================

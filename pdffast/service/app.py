@@ -21,14 +21,14 @@ PDFFast Core 不感知 FastAPI。
 
 from __future__ import annotations
 
-import os
 import asyncio
-import threading
 import logging
 import math
-from contextlib import asynccontextmanager
+import os
 import shutil
 import tempfile
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -40,13 +40,9 @@ from fastapi import (
 )
 from pydantic import BaseModel
 
+from pdffast import ExecutionTimeoutError, PDFFastError, PDFFastParser
 from pdffast.runtime import cancellable_parse
-
-from pdffast import (
-    PDFFastError,
-    PDFFastParser,
-    ExecutionTimeoutError,
-)
+from pdffast.service.admission import ParseAdmission
 
 
 # ============================================================
@@ -109,11 +105,14 @@ def _cleanup_budget() -> float:
 @asynccontextmanager
 async def service_lifespan(application: FastAPI):
     budget = _cleanup_budget()
+    admission = ParseAdmission()
+    application.state.admission = admission
     try:
         yield
     finally:
         # Uvicorn 在优雅关停时段结束后取消 HTTP 任务，再发出生命周期关闭事件。
         # 服务持续持有解析任务，直到清理完成。
+        admission.close()
         active = dict(application.state.parse_operations)
         for cancelled, _ in active.values():
             cancelled.set()
@@ -125,6 +124,7 @@ async def service_lifespan(application: FastAPI):
                     "In-process native calls cannot be forcibly stopped safely.",
                     budget, [active[task][1] for task in pending],
                 )
+        application.state.admission = None
 
 
 app = FastAPI(
@@ -133,6 +133,7 @@ app = FastAPI(
     lifespan=service_lifespan,
 )
 app.state.parse_operations = {}
+app.state.admission = None
 
 
 # ============================================================
@@ -141,14 +142,12 @@ app.state.parse_operations = {}
 
 
 def create_parser() -> PDFFastParser:
-    """
-    每次请求创建一个 Parser。
+    """每次请求使用独立的解析器，只读取服务端配置的 Profile。"""
 
-    当前先保持生命周期简单。
-    """
-
+    profile = os.environ.get("PDFFAST_PROVIDER_PROFILE")
     return PDFFastParser(
         project_root=PROJECT_ROOT,
+        provider_profile=PROJECT_ROOT / Path(profile).expanduser() if profile else None,
         output_root=OUTPUT_ROOT,
         output_mode="minimal",
     )
@@ -184,11 +183,7 @@ def _parse_pdf_sync(
     file: UploadFile,
     run_id: str,
 ) -> ParseResponse:
-    """
-    上传 PDF 并执行一次完整 PDFFast 解析。
-
-    JudgeAI 后续只依赖此接口。
-    """
+    """上传 PDF 并执行一次完整 PDFFast 解析。"""
 
     filename = (
         file.filename
@@ -198,6 +193,7 @@ def _parse_pdf_sync(
     if not filename.lower().endswith(
         ".pdf"
     ):
+        file.file.close()
         raise HTTPException(
             status_code=400,
             detail="仅支持 PDF 文件",
@@ -275,6 +271,7 @@ def _parse_pdf_sync(
         finally:
             file.file.close()
 
+
 @app.post("/parse", response_model=ParseResponse)
 async def parse_pdf(file: UploadFile = File(...)) -> ParseResponse:
     """保留同步解析，并在服务关停期间按任务取消。
@@ -284,16 +281,38 @@ async def parse_pdf(file: UploadFile = File(...)) -> ParseResponse:
     并解除隔离 Worker 的等待。进程内原生调用必须返回后才能
     观察取消信号，以免强行中止 Python 线程。
     """
+    admission = app.state.admission
+    if admission is None:  # Direct ASGI calls without lifespan.
+        admission = ParseAdmission()
+        app.state.admission = admission
+    try:
+        if not await admission.acquire():
+            raise HTTPException(
+                status_code=503, detail="解析服务繁忙，请稍后重试",
+                headers={"Retry-After": "1"},
+            )
+    except BaseException:
+        await file.close()
+        raise
+
     cancelled = threading.Event()
     run_id = f"api_{uuid4().hex}"
     with cancellable_parse(cancelled):
-        operation = asyncio.create_task(asyncio.to_thread(_parse_pdf_sync, file, run_id))
+        try:
+            operation = asyncio.create_task(asyncio.to_thread(_parse_pdf_sync, file, run_id))
+        except BaseException:
+            admission.release()
+            await file.close()
+            raise
         active = app.state.parse_operations
         active[operation] = (cancelled, run_id)
+
         def completed(task):
             active.pop(task, None)
+            admission.release()
             if not task.cancelled():
                 task.exception()  # 即使 HTTP 任务被重复取消，仍应读取解析失败。
+
         operation.add_done_callback(completed)
         try:
             return await asyncio.shield(operation)

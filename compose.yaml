@@ -6,6 +6,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: full
 
     ports:
       - "8010:8010"
@@ -13,6 +14,9 @@ services:
     environment:
       PDFFAST_PROJECT_ROOT: /app
       PDFFAST_OUTPUT_ROOT: /data/outputs
+      PDFFAST_MAX_CONCURRENT_PARSES: "${PDFFAST_MAX_CONCURRENT_PARSES:-2}"
+      PDFFAST_MAX_QUEUED_PARSES: "${PDFFAST_MAX_QUEUED_PARSES:-8}"
+      PDFFAST_QUEUE_TIMEOUT_SECONDS: "${PDFFAST_QUEUE_TIMEOUT_SECONDS:-30}"
 
       HOME: /root
 
@@ -25,6 +29,7 @@ services:
     volumes:
       - pdffast_outputs:/data/outputs
 
+    stop_grace_period: 70s
     restart: unless-stopped
 
 

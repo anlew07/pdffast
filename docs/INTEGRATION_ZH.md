@@ -85,6 +85,10 @@ uv run python -m pdffast.service
 | `PDFFAST_PORT` | `8020` |
 | `PDFFAST_PROJECT_ROOT` | 进程当前目录 |
 | `PDFFAST_OUTPUT_ROOT` | 项目根目录下的 `outputs/service` |
+| `PDFFAST_PROVIDER_PROFILE` | 未设置时沿用原服务配置。相对路径以项目根目录为准 |
+| `PDFFAST_MAX_CONCURRENT_PARSES` | 每进程 2 个解析任务，最小为 1 |
+| `PDFFAST_MAX_QUEUED_PARSES` | 每进程 8 个等待名额，设为 0 时忙则立即拒绝 |
+| `PDFFAST_QUEUE_TIMEOUT_SECONDS` | 最长等待 30 秒，必须是有限正数 |
 
 ```bash
 curl -fsS http://127.0.0.1:8020/health
@@ -96,7 +100,28 @@ curl -fsS -F 'file=@./document.pdf;type=application/pdf' \
 
 文件为空或文件名缺少 PDF 后缀时返回 HTTP 400。Core 解析失败通常返回 HTTP 500，运行预算用尽返回 HTTP 504。这两类 Core 错误的响应 `detail.error` 包含 `code` 和 `stage`。
 
-仓库也提供 [Dockerfile](../Dockerfile) 和 [Compose 配置](../compose.yaml)。Compose 的 HTTP 端口为 `8010`，结果挂载到 `pdffast_outputs` 卷。模型缓存需按 [Provider 运行环境](PROVIDER_RUNTIME_ENVIRONMENTS.md) 准备。
+解析名额按请求到达解析接口的顺序分配。排队已满、等待超时或服务正在关闭时，接口返回 HTTP 503 和 `Retry-After: 1`，客户端可退避重试。排队期间不启动解析线程和模型。请求取消后，运行名额保留到后台解析任务完成清理。排队时间与解析执行预算分别计时。
+
+这些限制只作用于 HTTP 的解析阶段。上传内容在排队前已由框架接收，上传体积上限可在入口代理设置。多个服务进程或多个副本各有自己的名额。Python、CLI 和 Embedded V1 直启不经过这条队列。
+
+### Docker 部署
+
+[默认 Compose](../compose.yaml) 使用 [Dockerfile](../Dockerfile) 的 `full` 目标，保留原先的主环境、MinerU、Marker 和 Docling。HTTP 端口为 `8010`，结果写入 `pdffast_outputs` 卷。两种镜像都通过 `python -m pdffast.service` 启动，停止宽限期为 70 秒。
+
+[轻量配置](../compose.lean.yaml) 使用 `lean` 目标，锁定 `production.indra-triple.json`。主环境安装服务和 RapidOCR，Indra 1.1.2 与 MinerU 各用独立解释器。它跳过 PaddleOCR、Marker 和 Docling。构建时仍需获取软件依赖，运行时离线使用已有模型。
+
+先按 [Provider 运行环境](PROVIDER_RUNTIME_ENVIRONMENTS.md) 准备并冻结可信模型。轻量配置从宿主机只读挂载以下内容。
+
+- `runtimes/indra/install_manifest.json` 和 `runtimes/indra/models/indra-ocr/`
+- `runtimes/mineru/model_assets_manifest.json` 和 `$HOME/mineru.json`
+- `$HOME/.cache/huggingface/hub/models--opendatalab--PDF-Extract-Kit-1.0/`，保留快照和对应的 `blobs`
+
+```bash
+docker compose -f compose.yaml -f compose.lean.yaml config --quiet
+docker compose -f compose.yaml -f compose.lean.yaml up --build
+```
+
+轻量版每次启动时在容器内转换模型路径，核对已冻结的版本和文件摘要，按当前挂载生成文件身份清单。三引擎依赖预检通过后才开始监听。模型或清单不匹配时启动失败。回到默认构建可用 `docker compose -f compose.yaml up --build`。
 
 ## 输出契约
 
