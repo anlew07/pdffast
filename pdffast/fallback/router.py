@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from pdffast._json_artifact import write_json_artifact
 from pdffast.fallback.planner import FallbackPlan
 
 
@@ -347,19 +348,17 @@ def create_capability_plan(
 
 def write_capability_plan(
     capability_plan: CapabilityPlan, output_dir: Path, *, include_markdown: bool = True,
-) -> None:
+) -> str:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     plan = capability_plan.data
-    (output_dir / "provider_plan.json").write_text(
-        json.dumps(plan, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    digest = write_json_artifact(output_dir / "provider_plan.json", plan)
     if include_markdown:
         (output_dir / "provider_plan.md").write_text(
             build_markdown(plan),
             encoding="utf-8",
         )
+    return digest
 
 
 def run_capability_routing(

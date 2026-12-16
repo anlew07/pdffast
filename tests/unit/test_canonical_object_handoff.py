@@ -168,9 +168,27 @@ def test_production_runner_passes_execution_selection_to_canonical_boundary(
     monkeypatch.setattr(runner, "run_section_discovery", lambda **kwargs: {})
     monkeypatch.setattr(runner, "run_page_structure", lambda **kwargs: {})
     monkeypatch.setattr(runner, "run_table_recovery", lambda **kwargs: {})
-    monkeypatch.setattr(runner, "create_text_flow_result", lambda **kwargs: object())
+    import weakref
+
+    class Diagnostic(dict):
+        pass
+
+    references = []
+
+    def flow(**kwargs):
+        diagnostic = Diagnostic()
+        references.append(weakref.ref(diagnostic))
+        return TextFlowResult(diagnostic, {}, {}, {}, {"kept": True})
+
+    def evidence(**kwargs):
+        assert references[0]() is kwargs["text_flow"].noise
+        report = Diagnostic()
+        references.append(weakref.ref(report))
+        return report
+
+    monkeypatch.setattr(runner, "create_text_flow_result", flow)
     monkeypatch.setattr(runner, "write_text_flow_result", lambda *args, **kwargs: None)
-    monkeypatch.setattr(runner, "create_evidence_report", lambda **kwargs: object())
+    monkeypatch.setattr(runner, "create_evidence_report", evidence)
     monkeypatch.setattr(runner, "write_evidence_report", lambda *args, **kwargs: None)
     monkeypatch.setattr(runner, "evaluate_evidence_report", lambda *args, **kwargs: object())
     monkeypatch.setattr(runner, "write_quality_report", lambda *args, **kwargs: None)
@@ -187,11 +205,13 @@ def test_production_runner_passes_execution_selection_to_canonical_boundary(
 
     def capture_canonical_boundary(
         actual_context, *, selection, section_alignment, text_flow, quality_report, capability_plan,
-        deadline=None,
+        deadline=None, written_sha256=None,
     ):
         assert actual_context is context
         assert selection is expected
         assert section_alignment == {}
+        assert text_flow.normalized_flow == {"kept": True}
+        assert all(ref() is None for ref in references)
         raise RuntimeError("selection reached canonical boundary")
 
     expected = selection
@@ -204,3 +224,27 @@ def test_production_runner_passes_execution_selection_to_canonical_boundary(
             normalizer=lambda *args: {},
             execute_providers=True,
         )
+
+
+def test_live_stage10_reuses_four_written_digests(tmp_path, v3_pipeline_inputs, monkeypatch):
+    import hashlib
+
+    context = _context(tmp_path)
+    _write_inputs(context, v3_pipeline_inputs)
+    expected = run_stage10(context)["canonical"]
+    artifacts = context.artifacts
+    paths = (
+        artifacts.native.text_flow, artifacts.observability.quality,
+        artifacts.observability.capability_plan, artifacts.providers.selected_index,
+    )
+    written = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+    objects = _object_inputs(v3_pipeline_inputs)
+    dumps = json.dumps
+
+    def guard(value, *args, **kwargs):
+        for key in ("native_flow", "quality_gate", "capability_plan", "selected_index"):
+            assert value is not v3_pipeline_inputs[key], f"{key} encoded twice"
+        return dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", guard)
+    assert run_stage10(context, written_sha256=written, **objects)["canonical"] == expected

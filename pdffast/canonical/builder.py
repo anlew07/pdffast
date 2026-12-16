@@ -34,6 +34,7 @@ def build_document(
     native_flow_data: Mapping[str, Any] | None = None,
     quality_data: Mapping[str, Any] | None = None,
     plan_data: Mapping[str, Any] | None = None,
+    written_sha256: Mapping[Path, str] | None = None,
     compact_fallback_content: bool = False,
 ) -> dict[str, Any]:
     """从原生解析与回退处理产物构建规范文档。"""
@@ -48,6 +49,7 @@ def build_document(
         native_flow_data=native_flow_data,
         quality_data=quality_data,
         plan_data=plan_data,
+        written_sha256=written_sha256,
         compact_fallback_content=compact_fallback_content,
     )
     return with_document_units(base, document_units, admissions)

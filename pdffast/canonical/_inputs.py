@@ -25,9 +25,10 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def sha256_artifact_data(value: Mapping[str, Any]) -> str:
+def sha256_artifact_data(value: Mapping[str, Any], *, newline: bool = False) -> str:
     """对原生文本流、质量判定和能力声明写出的原始 JSON 字节计算哈希。"""
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8")).hexdigest()
+    encoded = json.dumps(value, ensure_ascii=False, indent=2)
+    return hashlib.sha256((encoded + ("\n" if newline else "")).encode("utf-8")).hexdigest()
 
 
 def nonempty_text(canonical: dict[str, Any] | None) -> str:

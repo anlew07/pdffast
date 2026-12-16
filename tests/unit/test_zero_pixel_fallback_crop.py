@@ -214,3 +214,74 @@ def test_minimum_pixel_expansion_remains_clipped_to_page_boundary():
     assert x1 == 100 and bottom == 100
     assert (x1 - x0) >= 2 * 72 / 300 - 1e-8
     assert (bottom - top) >= 2 * 72 / 300 - 1e-8
+
+
+def test_quality_raster_reuses_only_same_page_dpi_and_antialias(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from pdffast._raster import PageRasterCache
+    from pdffast.quality.gate_raster import _render_region_rgb
+
+    path = blank_pdf(tmp_path / "quality.pdf")
+    manifest = {"page_geometry": {"width": 100, "height": 100}}
+    boxes = [(10, 20, 70, 90), (20, 20, 80, 90), (21, 20, 22, 35)]
+    regions = [{"bbox": dict(zip(("x0", "top", "x1", "bottom"), box))} for box in boxes]
+    rendered = []
+    original = display.get_page_image
+
+    def track(**kwargs):
+        image = original(**kwargs)
+        rendered.append((kwargs["resolution"], kwargs["antialias"], image))
+        return image
+
+    with pdfplumber.open(path) as first, pdfplumber.open(path) as second:
+        page = first.pages[0]
+        expected = [_render_region_rgb(page, manifest, region, 144) for region in regions]
+        monkeypatch.setattr(display, "get_page_image", track)
+        with pytest.raises(RuntimeError, match="interrupted"), closing(PageRasterCache()) as cache:
+            for region, (pixels, meta) in zip(regions, expected):
+                actual, info = _render_region_rgb(page, manifest, region, 144, cache)
+                assert info == meta and actual.tobytes() == pixels.tobytes()
+            assert len(rendered) == 2
+            dpi = rendered[-1][0]
+            assert dpi > 144
+            cache.crop(page, boxes[0], dpi, antialias=False)
+            cache.crop(second.pages[0], boxes[0], dpi, antialias=False)
+            assert [(d, aa) for d, aa, _ in rendered] == [
+                (144, True), (dpi, True), (dpi, False), (dpi, False),
+            ]
+            raise RuntimeError("interrupted")
+        for _, _, image in rendered:
+            with pytest.raises(ValueError, match="closed"):
+                image.getpixel((0, 0))
+
+
+@pytest.mark.parametrize("wrong_count", [False, True])
+def test_quality_checks_and_renders_with_one_open_file(tmp_path, monkeypatch, wrong_count):
+    from pdffast.quality import gate
+
+    pdf = blank_pdf(tmp_path / "source.pdf")
+    count = 2 if wrong_count else 1
+    manifest = {
+        "stage": 7, "artifact_role": "native_pipeline_final_evidence_manifest",
+        "final_flow_accounting_completed": True, "source_file": pdf.name, "page_count": count,
+        "pages": [{"page_number": i + 1} for i in range(count)],
+    }
+    opened = []
+    original = pdfplumber.open
+
+    def track(*args, **kwargs):
+        doc = original(*args, **kwargs)
+        opened.append(doc)
+        return doc
+
+    def interrupt(page, result, image_filter, pdf_page, *args):
+        assert not pdf_page.pdf.stream.closed
+        raise RuntimeError("interrupt probe")
+
+    monkeypatch.setattr(pdfplumber, "open", track)
+    monkeypatch.setattr(gate, "page_quality_gate", lambda _: {"gate_state": gate.GATE_UNCERTAIN})
+    monkeypatch.setattr(gate, "assess_non_text_regions", interrupt)
+    with pytest.raises(ValueError if wrong_count else RuntimeError, match="页数" if wrong_count else "interrupt"):
+        gate.build_quality_gate(manifest, tmp_path / "manifest.json", pdf, 144, None)
+    assert len(opened) == 1 and opened[0].stream.closed

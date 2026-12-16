@@ -30,7 +30,7 @@ from .production_profile import ProductionProfile, load_production_profile
 ENV_PROBE = """
 import importlib.metadata as m, json, platform
 print(json.dumps([platform.python_version(), sorted(
-    (d.metadata['Name'].lower(), d.version) for d in m.distributions() if d.metadata['Name']
+    (info['Name'].lower(), info['Version']) for d in m.distributions() if (info := d.metadata)['Name']
 )]))
 """
 
@@ -55,8 +55,8 @@ def _packages(
 ) -> tuple[str, dict[str, str]]:
     if python is None:
         return sys.version.split()[0], {
-            d.metadata["Name"].lower(): d.version for d in metadata.distributions()
-            if d.metadata["Name"]
+            info["Name"].lower(): info["Version"] for d in metadata.distributions()
+            if (info := d.metadata)["Name"]
         }
     check_execution_budget(deadline, stage="production_preflight")
     timeout = 15 if deadline is None else min(15, max(0, deadline - monotonic()))

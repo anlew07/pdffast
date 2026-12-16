@@ -14,6 +14,8 @@ from tempfile import mkdtemp
 from typing import Any, Callable, Iterator
 
 import pdfplumber
+
+from pdffast._raster import PageRasterCache
 from pdffast.quality.gate import QualityReport
 
 LOGGER = logging.getLogger(__name__)
@@ -261,14 +263,10 @@ class _RegionRasterCache:
         self._remaining = Counter(
             task["page_number"] for task in tasks if task["task_type"] != TASK_PAGE_FALLBACK
         )
-        self._page = None
-        self._original = None
+        self._cache = PageRasterCache()
 
     def close(self) -> None:
-        if self._original is not None:
-            self._original.close()
-            self._original = None
-            self._page = None
+        self._cache.close()
 
     def finish_crop(self, page_number: int) -> None:
         self._remaining[page_number] -= 1
@@ -276,23 +274,9 @@ class _RegionRasterCache:
             self.close()
 
     def crop(self, page, clip):
-        from pdfplumber import display
-
-        cropped = page.crop(clip, strict=False)
-        if self._page is not page:
-            self.close()
-            if self._remaining[page.page_number] <= 1:
-                return cropped.to_image(resolution=self.dpi).original
-            # 复用 pdfplumber 裁剪前的底图。坐标投影、旋转和 CropBox 仍由 PageImage 处理。
-            self._original = display.get_page_image(
-                stream=page.pdf.stream,
-                path=page.pdf.path,
-                page_ix=page.page_number - 1,
-                resolution=self.dpi,
-                password=page.pdf.password,
-            )
-            self._page = page
-        return display.PageImage(cropped, original=self._original, resolution=self.dpi).original
+        return self._cache.crop(
+            page, clip, self.dpi, antialias=False, reuse=self._remaining[page.page_number] > 1,
+        )
 
 
 def _rasterize_task(page, task: dict[str, Any], path: Path, page_dpi: int, regions: _RegionRasterCache) -> None:

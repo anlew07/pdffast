@@ -7,6 +7,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from pdffast._json_artifact import write_json_artifact
+
 from .normalized import records_by_start_page
 from .shared import TextFlowResult
 
@@ -1276,7 +1278,7 @@ def write_text_flow_result(
     include_markdown: bool = True,
     include_cross_page_details: bool = True,
     compact_diagnostics: bool = False,
-) -> None:
+) -> str:
     """保存文本流机器结果，按需写出跨页明细和 Markdown 视图。"""
     output_dir = Path(output_dir)
     output_dir.mkdir(
@@ -1288,24 +1290,22 @@ def write_text_flow_result(
         "reading_order.json": flow.reading_order,
         "paragraphs.json": flow.paragraphs,
         "cross_page_paragraphs.json": flow.cross_page_paragraphs,
-        "normalized_text_flow.json": flow.normalized_flow,
     }
     if not include_cross_page_details:
         del json_artifacts["cross_page_paragraphs.json"]
     for name, value in json_artifacts.items():
-        # normalized_text_flow.json 的原始字节参与最终文档的来源摘要。
-        compact = compact_diagnostics and name != "normalized_text_flow.json"
         with (output_dir / name).open("w", encoding="utf-8") as file:
             json.dump(
                 value,
                 file,
                 ensure_ascii=False,
-                indent=None if compact else 2,
-                separators=(",", ":") if compact else None,
+                indent=None if compact_diagnostics else 2,
+                separators=(",", ":") if compact_diagnostics else None,
             )
 
+    digest = write_json_artifact(output_dir / "normalized_text_flow.json", flow.normalized_flow)
     if not include_markdown:
-        return
+        return digest
 
     (output_dir / "noise_candidates.md").write_text(
         render_markdown(flow.noise),
@@ -1327,3 +1327,4 @@ def write_text_flow_result(
         render_readable_final_markdown(flow.normalized_flow),
         encoding="utf-8",
     )
+    return digest

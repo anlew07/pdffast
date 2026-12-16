@@ -6,6 +6,8 @@ import math
 from pathlib import Path
 from typing import Any
 
+from pdffast._raster import PageRasterCache
+
 from .gate_page import (
     REGION_ACTION_PAGE_OCR,
     REGION_ACTION_PRESERVE,
@@ -78,6 +80,7 @@ def _render_region_rgb(
     manifest_page: dict[str, Any],
     region: dict[str, Any],
     base_dpi: int,
+    raster_cache: PageRasterCache | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """通过现有 PDF 渲染器取得区域边界框内的彩色图像。"""
     page_geom = manifest_page.get("page_geometry") or {}
@@ -101,8 +104,12 @@ def _render_region_rgb(
         raise ValueError("region 映射到 PDF 后为空。")
 
     dpi = _adaptive_probe_dpi(bbox, base_dpi)
-    cropped_page = pdf_page.crop((x0, top, x1, bottom), strict=False)
-    image = cropped_page.to_image(resolution=dpi, antialias=True).original.convert("RGB")
+    clip = (x0, top, x1, bottom)
+    if raster_cache is None:
+        source = pdf_page.crop(clip, strict=False).to_image(resolution=dpi, antialias=True).original
+    else:
+        source = raster_cache.crop(pdf_page, clip, dpi, antialias=True)
+    image = source.convert("RGB")
 
     return image, {
         "renderer": "pdfplumber_page_to_image",
@@ -487,6 +494,7 @@ def raster_probe_region(
     region_assessment: dict[str, Any],
     base_dpi: int,
     debug_crop_dir: Path | None,
+    raster_cache: PageRasterCache | None = None,
 ) -> dict[str, Any]:
     # 已确定整页 OCR 的页面直接沿用该结论。
     if region_assessment.get("geometry_action") == REGION_ACTION_PAGE_OCR:
@@ -502,7 +510,7 @@ def raster_probe_region(
         }
 
     try:
-        rgb, render_meta = _render_region_rgb(pdf_page, manifest_page, region_source, base_dpi)
+        rgb, render_meta = _render_region_rgb(pdf_page, manifest_page, region_source, base_dpi, raster_cache)
         metrics = _raster_metrics(ImageFilter, rgb)
         classification, final_action, confidence, reason, probe_hints = _classify_raster_probe(
             metrics,
@@ -551,10 +559,11 @@ def raster_probe_inline_cluster(
     cluster: dict[str, Any],
     base_dpi: int,
     debug_crop_dir: Path | None,
+    raster_cache: PageRasterCache | None = None,
 ) -> dict[str, Any]:
     try:
         pseudo_region = {"bbox": cluster.get("context_bbox") or {}, "region_id": cluster.get("cluster_id")}
-        rgb, render_meta = _render_region_rgb(pdf_page, manifest_page, pseudo_region, base_dpi)
+        rgb, render_meta = _render_region_rgb(pdf_page, manifest_page, pseudo_region, base_dpi, raster_cache)
         metrics = _raster_metrics(ImageFilter, rgb)
         _classification, _action, confidence, _reason, probe_hints = _classify_raster_probe(
             metrics, REGION_TINY_FRAGMENT, True

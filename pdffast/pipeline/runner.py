@@ -89,6 +89,7 @@ def assemble_document(
     text_flow: TextFlowResult | None = None,
     quality_report: QualityReport | None = None,
     capability_plan: CapabilityPlan | None = None,
+    written_sha256: dict[Path, str] | None = None,
     deadline: float | None = None,
 ) -> dict[str, Any]:
     """组装结构化文档，渲染 Markdown，并审计最终结果。"""
@@ -126,6 +127,7 @@ def assemble_document(
         native_flow_data=text_flow.normalized_flow if text_flow is not None else None,
         quality_data=quality_report.data if quality_report is not None else None,
         plan_data=capability_plan.data if capability_plan is not None else None,
+        written_sha256=written_sha256,
         compact_fallback_content=context.output_mode == "minimal",
     )
     keep_snapshots = context.output_mode != "minimal"
@@ -320,7 +322,7 @@ def run_core_pipeline(
                 snapshot_pages=snapshot_pages,
                 page_structure=page_structure,
             )
-            write_text_flow_result(
+            flow_digest = write_text_flow_result(
                 text_flow_result, diagnostics.text_flow_dir,
                 include_markdown=keep_diagnostics, include_cross_page_details=keep_diagnostics,
                 compact_diagnostics=not keep_diagnostics,
@@ -342,7 +344,12 @@ def run_core_pipeline(
                 section_alignment=section_alignment,
                 page_structure=page_structure,
             )
-            del snapshot_meta, snapshot_pages, page_structure
+            del snapshot_meta, snapshot_pages, page_structure, profile, table_result
+            # Stage 10 只读取归一化结果，避免在 OCR 期间持有原生诊断树。
+            text_flow_result = TextFlowResult(
+                noise={}, reading_order={}, paragraphs={}, cross_page_paragraphs={},
+                normalized_flow=text_flow_result.normalized_flow,
+            )
             write_evidence_report(
                 evidence_report, observable.evidence.parent, include_markdown=keep_diagnostics,
                 compact=not keep_diagnostics,
@@ -357,7 +364,8 @@ def run_core_pipeline(
                 probe_dpi=context.region_dpi,
                 save_probe_crops=keep_diagnostics,
             )
-            write_quality_report(
+            del evidence_report
+            quality_digest = write_quality_report(
                 quality_report, observable.quality.parent, include_markdown=keep_diagnostics,
             )
             check_execution_deadline(deadline)
@@ -380,7 +388,7 @@ def run_core_pipeline(
             progress("fallback_planning_completed", "fallback_planning")
             progress("capability_routing_started", "capability_routing")
             capability_plan = create_capability_plan(fallback_plan=fallback_plan, manifest_path=observable.fallback_plan)
-            write_capability_plan(
+            plan_digest = write_capability_plan(
                 capability_plan, observable.capability_plan.parent, include_markdown=keep_diagnostics,
             )
             progress("capability_routing_completed", "provider_policy")
@@ -445,10 +453,17 @@ def run_core_pipeline(
                         },
                     )
             check_execution_deadline(deadline)
+            written_sha256 = {
+                native.text_flow: flow_digest,
+                observable.quality: quality_digest,
+                observable.capability_plan: plan_digest,
+            }
+            if production.selected_index_sha256 is not None:
+                written_sha256[providers.selected_index] = production.selected_index_sha256
             final = assemble_document(
                 context, selection=production, section_alignment=section_alignment,
                 text_flow=text_flow_result, quality_report=quality_report,
-                capability_plan=capability_plan, deadline=deadline,
+                capability_plan=capability_plan, written_sha256=written_sha256, deadline=deadline,
             )
             final["production_manifest"] = production.manifest
             render_manifest = final["render_manifest"]

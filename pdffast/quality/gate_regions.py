@@ -6,6 +6,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from pdffast._raster import PageRasterCache
+
 from .gate_inline import build_inline_raster_clusters, covered_by_inline_context
 from .gate_page import (
     DECISION_LAYOUT_FALLBACK_REQUIRED,
@@ -40,6 +42,7 @@ def assess_non_text_regions(
     pdf_page: Any,
     probe_dpi: int,
     debug_crop_dir: Path | None,
+    raster_cache: PageRasterCache | None = None,
 ) -> dict[str, Any]:
     candidates = [
         region
@@ -61,6 +64,8 @@ def assess_non_text_regions(
     )
 
     inline_clusters = build_inline_raster_clusters(page, assessments)
+    if len(candidates) + len(inline_clusters) <= 1:
+        raster_cache = None
     member_to_cluster: dict[str, str] = {}
     for cluster in inline_clusters:
         for rid in cluster.get("member_region_ids") or []:
@@ -117,6 +122,7 @@ def assess_non_text_regions(
                 item,
                 probe_dpi,
                 debug_crop_dir,
+                raster_cache,
             )
         else:
             final_action = REGION_ACTION_PAGE_OCR if item.get("geometry_action") == REGION_ACTION_PAGE_OCR else item.get("geometry_action")
@@ -144,6 +150,7 @@ def assess_non_text_regions(
                 cluster,
                 probe_dpi,
                 debug_crop_dir,
+                raster_cache,
             )
 
     class_counts = Counter(item["classification"] for item in assessments)

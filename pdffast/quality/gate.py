@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+from pdffast._json_artifact import write_json_artifact
+from pdffast._raster import PageRasterCache
 
 from .evidence import EvidenceReport
 from .gate_diagnostics import render_markdown
@@ -118,7 +122,10 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
         )
 
 
-def validate_pdf_identity(manifest: dict[str, Any], pdf_path: Path, pdfplumber: Any) -> dict[str, Any]:
+@contextmanager
+def _open_verified_pdf(
+    manifest: dict[str, Any], pdf_path: Path, pdfplumber: Any,
+) -> Iterator[tuple[Any, dict[str, Any]]]:
     if not pdf_path.exists():
         raise FileNotFoundError(f"PDF 不存在：{pdf_path}")
     expected_name = str(manifest.get("source_file") or "")
@@ -128,17 +135,22 @@ def validate_pdf_identity(manifest: dict[str, Any], pdf_path: Path, pdfplumber: 
         )
     with pdfplumber.open(pdf_path) as doc:
         pdf_page_count = len(doc.pages)
-    manifest_page_count = safe_int(manifest.get("page_count"), -1)
-    if pdf_page_count != manifest_page_count:
-        raise ValueError(
-            f"PDF 页数与 Stage7 不一致：manifest={manifest_page_count}, pdf={pdf_page_count}"
-        )
-    return {
-        "path": str(pdf_path),
-        "name": pdf_path.name,
-        "page_count": pdf_page_count,
-        "identity_check": "filename_and_page_count_match_stage7",
-    }
+        manifest_page_count = safe_int(manifest.get("page_count"), -1)
+        if pdf_page_count != manifest_page_count:
+            raise ValueError(
+                f"PDF 页数与 Stage7 不一致：manifest={manifest_page_count}, pdf={pdf_page_count}"
+            )
+        yield doc, {
+            "path": str(pdf_path),
+            "name": pdf_path.name,
+            "page_count": pdf_page_count,
+            "identity_check": "filename_and_page_count_match_stage7",
+        }
+
+
+def validate_pdf_identity(manifest: dict[str, Any], pdf_path: Path, pdfplumber: Any) -> dict[str, Any]:
+    with _open_verified_pdf(manifest, pdf_path, pdfplumber) as (_, identity):
+        return identity
 
 
 def build_quality_gate(
@@ -164,18 +176,17 @@ def build_quality_gate(
     pdf_doc: Any = None
     ImageFilter: Any = None
 
-    if uncertain_count > 0:
-        if pdf_path is None:
-            raise RuntimeError(
-                f"Stage8 发现 {uncertain_count} 个 UNCERTAIN_NEEDS_PROBE 页面；"
-                "只有这些页面需要 --pdf 做轻量视觉 probe。"
-            )
-        pdfplumber, ImageFilter = require_probe_dependencies()
-        pdf_identity = validate_pdf_identity(manifest, pdf_path, pdfplumber)
-        pdf_doc = pdfplumber.open(pdf_path)
-
     page_results: list[dict[str, Any]] = []
-    try:
+    with ExitStack() as stack:
+        if uncertain_count > 0:
+            if pdf_path is None:
+                raise RuntimeError(
+                    f"Stage8 发现 {uncertain_count} 个 UNCERTAIN_NEEDS_PROBE 页面；"
+                    "只有这些页面需要 --pdf 做轻量视觉 probe。"
+                )
+            pdfplumber, ImageFilter = require_probe_dependencies()
+            pdf_doc, pdf_identity = stack.enter_context(_open_verified_pdf(manifest, pdf_path, pdfplumber))
+
         for page, result in staged:
             page_number = safe_int(page.get("page_number"), -1)
             pdf_page = None
@@ -186,23 +197,16 @@ def build_quality_gate(
                     raise ValueError(f"Stage7 page_number 越界：{page_number}")
                 pdf_page = pdf_doc.pages[page_number - 1]
 
-            result["non_text_assessment"] = assess_non_text_regions(
-                page,
-                result,
-                ImageFilter,
-                pdf_page,
-                probe_dpi,
-                debug_crop_dir,
-            )
+            with closing(PageRasterCache()) as raster_cache:
+                result["non_text_assessment"] = assess_non_text_regions(
+                    page, result, ImageFilter, pdf_page, probe_dpi, debug_crop_dir, raster_cache,
+                )
             nta = result["non_text_assessment"]
             if nta.get("region_fallback_required_region_ids") or nta.get("inline_raster_clusters"):
                 result["region_followup"] = "execute_generic_region_fallback_in_stage9"
             elif result.get("decision") == DECISION_NATIVE_PASS_WITH_NON_TEXT:
                 result["region_followup"] = "preserve_non_text_with_native"
             page_results.append(result)
-    finally:
-        if pdf_doc is not None:
-            pdf_doc.close()
 
     decision_counts = Counter(result["decision"] for result in page_results)
     route_counts = Counter(result["route"] for result in page_results)
@@ -446,19 +450,17 @@ def create_quality_report(
     )
 
 
-def write_quality_report(report: QualityReport, output_dir: Path, *, include_markdown: bool = True) -> None:
+def write_quality_report(report: QualityReport, output_dir: Path, *, include_markdown: bool = True) -> str:
     """写出机器 JSON，并按需生成 Markdown 诊断报告。"""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "quality_gate.json").write_text(
-        json.dumps(report.data, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    digest = write_json_artifact(output_dir / "quality_gate.json", report.data)
     if include_markdown:
         (output_dir / "quality_gate.md").write_text(
             render_markdown(report.data),
             encoding="utf-8",
         )
+    return digest
 
 
 def run_quality_gate(

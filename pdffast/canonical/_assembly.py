@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
-import json
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -198,6 +196,7 @@ def assemble_document(
     native_flow_data: Mapping[str, Any] | None = None,
     quality_data: Mapping[str, Any] | None = None,
     plan_data: Mapping[str, Any] | None = None,
+    written_sha256: Mapping[Path, str] | None = None,
     compact_fallback_content: bool = False,
 ) -> dict[str, Any]:
     native = native_flow_data if native_flow_data is not None else load_json(native_path)
@@ -607,14 +606,22 @@ def assemble_document(
         in {"REGION_TEXT_ENRICHMENT", "REGION_PRESERVED_UNRESOLVED", "REGION_IMAGE_CONFIRMED"}
     )
     wrapper_count = len(selected_wrappers)
+
+    def source(path: Path, data: Mapping[str, Any] | None, *, index: bool = False) -> dict[str, str]:
+        # Only the live object handoff has writer digests. Replay always hashes its own inputs.
+        if data is None:
+            digest = sha256_file(path)
+        elif written_sha256 is not None and path in written_sha256:
+            digest = written_sha256[path]
+        else:
+            digest = sha256_artifact_data(data, newline=index)
+        return {"path": str(path), "sha256": digest}
+
     source_files = {
-        "native_flow": {"path": str(native_path), "sha256": sha256_file(native_path) if native_flow_data is None else sha256_artifact_data(native_flow_data), "version": native.get("version")},
-        "quality_gate": {"path": str(qg_path), "sha256": sha256_file(qg_path) if quality_data is None else sha256_artifact_data(quality_data), "version": qg.get("version")},
-        "provider_plan": {"path": str(plan_path), "sha256": sha256_file(plan_path) if plan_data is None else sha256_artifact_data(plan_data), "version": plan.get("version")},
-        "selected_prediction_index": {"path": str(selected_index_path), "sha256": (
-            sha256_file(selected_index_path) if selected_index_data is None else
-            hashlib.sha256((json.dumps(selected_index_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")).hexdigest()
-        )},
+        "native_flow": {**source(native_path, native_flow_data), "version": native.get("version")},
+        "quality_gate": {**source(qg_path, quality_data), "version": qg.get("version")},
+        "provider_plan": {**source(plan_path, plan_data), "version": plan.get("version")},
+        "selected_prediction_index": source(selected_index_path, selected_index_data, index=True),
         "selected_prediction_dir": str(selected_dir),
     }
 

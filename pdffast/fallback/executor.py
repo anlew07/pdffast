@@ -10,6 +10,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, Callable, Iterator
 
+from pdffast._json_artifact import write_json_artifact
 from pdffast.errors import ExecutionTimeoutError
 from pdffast.fallback.policy import ProviderExecutionPlan
 from pdffast.fallback.predictions import can_select_source_image
@@ -36,6 +37,7 @@ class ProviderExecutionResult:
     manifest: dict[str, Any]
     selected_index: dict[str, Any]
     selected_predictions: list[dict[str, Any]]
+    selected_index_sha256: str | None = None
 
 
 def _provider_chain(task: dict[str, Any]) -> list[str]:
@@ -485,10 +487,10 @@ def execute_provider_plan(
         "task_count": len(selected_index),
         "items": selected_index,
     }
-    _write_json(paths.selected_index, index)
+    index_digest = write_json_artifact(paths.selected_index, index, newline=True)
     if observation is not None:
         observation.providers_finished()
-    return ProviderExecutionResult(manifest, index, selected_predictions)
+    return ProviderExecutionResult(manifest, index, selected_predictions, index_digest)
 
 
 def execute_fallback(
