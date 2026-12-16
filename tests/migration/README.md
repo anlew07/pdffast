@@ -1,28 +1,32 @@
-# V2 → V3 migration tests
+# 历史迁移测试
 
-These opt-in tests compare V3 with a separate, read-only V2 checkout. The default test suite
-and production runs require no V2 files or environments.
-
-Run the migration checks with the V2 checkout and a development sample.
+在安装了测试依赖的 V3 仓库根目录运行以下命令。测试只需当前检出，无需旧项目、真实申请书、OCR 模型或历史运行目录。
 
 ```bash
-PDFFAST_REFERENCE_ROOT=/path/to/read-only-v2 \
-PDFFAST_SAMPLE_PDF=/path/to/case_002.pdf \
-  uv run pytest -q -rP -m migration
+.venv/bin/python -m pytest -q -m migration tests/migration
 ```
 
-For the two native section cases, `-rP` shows which V2 reference supplied the ordered text
-records and the four word counts.
+## 固定对照值
 
-| Label | Reference |
+[合成申请书](../fixtures/migration/synthetic.pdf) 是两页虚构材料，包含中文章节、表格、坐标、读数和页码。测试读取[固定对照值](../fixtures/migration/baseline.json)，并校验文件摘要。
+
+2026 年 12 月 16 日，导出前后均核对了[旧版源码清单](../contracts/reference_source_manifest.json)中的 21 个文件。旧版原生解析第 1 到第 7 阶段和旧版预测规范化器分别生成对照值。原始历史运行目录缺失，两份真实样本使用经校验的旧版源码重新计算。清单仅记录来源，V3 不加载其中列出的脚本。
+
+| 检查内容 | 比对方式 |
 | --- | --- |
-| `stored` | Files under `outputs/pipeline_runs/<case>_final_bench_v1` in the V2 checkout. This label alone does not verify their history. |
-| `stored-rebuild` | Stored files whose root has a `rebuild_manifest.json` declaring `rebuild: true`. |
-| `v2-replay` | The entire run directory was absent. The test verified V2 against [the frozen source manifest](../contracts/reference_source_manifest.json) and ran stages 1–7 on the same PDF using V2's `.venv/bin/python`. |
+| 原生页面 | 核对输入摘要和页数，单独检查快照路径，比较其余页面特征和 JSONL 快照的摘要。 |
+| 章节和正文 | 核对标题与所在页、正文记录数、按原顺序排列的全部文本摘要，以及四项词数统计。 |
+| 七组模拟识别结果 | 固定相对文件名，逐组比较完整规范化 JSON 的 UTF-8 字节摘要。 |
+| 六组引擎配置 | 按显式迁移规则检查旧字段、解释器路径和启用状态，配置仅作数据比对。 |
 
-Replays use a temporary directory that is removed on success or failure. They require no OCR
-models. A partial or corrupt run, a source manifest mismatch, or a failed V2 stage fails the
-check. A replay verifies agreement with the frozen source. It cannot recover lost archives.
+页面特征与正文列表使用 UTF-8 紧凑 JSON，保留非 ASCII 字符，按键排序，列表顺序保持不变。预测结果使用两空格缩进并保留原始键顺序。所有摘要均使用 SHA-256。对照发生变化时应核对差异和独立来源，避免用待测版本自动改写预期结果。
 
-Do not point this variable at the active V3 checkout. Do not use a migration test's historical PASS
-as evidence for the current V3 commit.
+## 真实样本
+
+`case_001` 和 `case_002` 沿用相同检查，归入[真实数据回归](../regression/README.md)。仓库只保存输入及输出摘要、页数、正文记录数和词数。实际 PDF 只在本机保留。以下示例适用于样本在当前项目的 `benchmark/samples/real/` 目录时。
+
+```bash
+PDFFAST_TEST_DATA_ROOT="$PWD" .venv/bin/python -m pytest -q -m regression tests/migration
+```
+
+合成样本通过只表示这份样本与固定对照一致。验收真实文档时应单独记录真实回归的结果。

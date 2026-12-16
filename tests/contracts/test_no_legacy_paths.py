@@ -12,19 +12,25 @@ def test_current_v3_surfaces_do_not_reference_legacy_workspaces_or_runs() -> Non
         "case_008_final_bench_v1",
         "outputs/final_structure_regression",
         "~/Workspace/resource",
+        "PDFFAST_REFERENCE_ROOT",
+        "PDFFAST_SAMPLE_PDF",
+        "tools.migration.baseline",
+        "tools.migration.native_reference",
     )
     paths = []
     for directory in (
         "pdffast", "scripts", "tests/unit", "tests/contracts",
-        "tests/provider", "tests/regression",
+        "tests/provider", "tests/regression", "tests/migration", "tools/migration",
     ):
         paths.extend((root / directory).rglob("*.py"))
     paths.extend((root / "configs").rglob("*.json"))
+    paths.extend((root / "tests/fixtures/migration").rglob("*.json"))
     paths.extend((root / "docs/contracts").rglob("*.md"))
     paths.extend((root / "docs/contracts").rglob("*.json"))
     paths.extend(
         root / path for path in (
             "README.md",
+            "tests/migration/README.md",
             "docs/README.md",
             "docs/QUICKSTART_ZH.md",
             "docs/PROVIDER_RUNTIME_ENVIRONMENTS.md",

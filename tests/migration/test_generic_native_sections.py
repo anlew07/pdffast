@@ -1,5 +1,6 @@
-"""Characterize the template-free native path on the reference sample."""
+"""Use the same frozen checks on the bundled PDF and opt-in real samples."""
 
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -13,22 +14,46 @@ from pdffast.native.tables import run_table_recovery
 from pdffast.native.text_flow import create_text_flow_result, write_text_flow_result
 from pdffast.quality.evidence import create_evidence_report, write_evidence_report
 from pdffast.quality.gate import evaluate_evidence_report, write_quality_report
-from tools.migration.native_reference import load_native_reference
 
 
-pytestmark = pytest.mark.migration
+def _digest(value: object) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return sha256(encoded.encode()).hexdigest()
 
-@pytest.mark.parametrize("case_id", ("case_001", "case_002"))
-def test_real_pdf_generic_sections_and_accounting(tmp_path: Path, case_id: str) -> None:
-    reference_root = os.environ.get("PDFFAST_REFERENCE_ROOT")
-    if reference_root:
-        pdf = Path(reference_root).resolve() / "benchmark/samples/real" / f"{case_id}.pdf"
-    elif case_id == "case_002" and os.environ.get("PDFFAST_SAMPLE_PDF"):
-        pdf = Path(os.environ["PDFFAST_SAMPLE_PDF"]).resolve()
+
+@pytest.fixture(scope="module", params=[
+    pytest.param("synthetic.pdf", marks=pytest.mark.migration),
+    pytest.param("case_001.pdf", marks=pytest.mark.regression),
+    pytest.param("case_002.pdf", marks=pytest.mark.regression),
+])
+def native_profile(request, tmp_path_factory, migration_baseline):
+    name = request.param
+    if name == "synthetic.pdf":
+        pdf = Path(__file__).resolve().parents[1] / "fixtures/migration" / name
     else:
-        pytest.skip("PDFFAST_REFERENCE_ROOT is required for this real PDF")
-    profile = tmp_path / "01/page_profile.json"
-    snapshot = tmp_path / "01/page_snapshot.jsonl"
+        root = os.environ.get("PDFFAST_TEST_DATA_ROOT")
+        if not root:
+            pytest.skip("PDFFAST_TEST_DATA_ROOT is required for real-PDF regression")
+        pdf = Path(root).resolve() / "benchmark/samples/real" / name
+    expected = migration_baseline["native"][name]
+    assert sha256(pdf.read_bytes()).hexdigest() == expected["input_sha256"], f"Unexpected sample: {name}"
+    directory = tmp_path_factory.mktemp(pdf.stem)
+    profile = directory / "page_profile.json"
+    snapshot = directory / "page_snapshot.jsonl"
+    run_profiler(pdf_path=pdf, profile_output=profile, snapshot_output=snapshot, table_mode="auto")
+    return pdf, profile, snapshot, expected
+
+
+def test_profiler_artifacts_match_reference(native_profile) -> None:
+    _, profile, snapshot, expected = native_profile
+    data = json.loads(profile.read_bytes())
+    assert data.pop("snapshot_file") == str(snapshot)
+    assert _digest(data) == expected["profile_sha256"]
+    assert sha256(snapshot.read_bytes()).hexdigest() == expected["snapshot_sha256"]
+
+
+def test_generic_sections_and_accounting(tmp_path: Path, native_profile) -> None:
+    pdf, profile, snapshot, expected = native_profile
     sections_path = tmp_path / "03/section_alignment.json"
     structure = tmp_path / "04/page_structure.json"
     tables_dir = tmp_path / "05"
@@ -36,10 +61,9 @@ def test_real_pdf_generic_sections_and_accounting(tmp_path: Path, case_id: str) 
     evidence_dir = tmp_path / "07"
     quality_dir = tmp_path / "08"
 
-    run_profiler(pdf_path=pdf, profile_output=profile, snapshot_output=snapshot, table_mode="auto")
     sections = run_section_discovery(profile_path=profile, snapshot_path=snapshot, output_path=sections_path)
     snapshots = load_snapshot_pages(snapshot)
-    assert len(sections["pages"]) == sections["page_count"] == len(snapshots)
+    assert len(sections["pages"]) == sections["page_count"] == len(snapshots) == expected["page_count"]
     assert sections["sections"]
     assert all(
         section["title"] in snapshots[section["anchor_page"]]["native_text"]
@@ -69,14 +93,8 @@ def test_real_pdf_generic_sections_and_accounting(tmp_path: Path, case_id: str) 
     write_quality_report(quality, quality_dir)
     assert (quality_dir / "quality_gate.json").is_file()
 
-    if reference_root:
-        source, old_flow, old_evidence = load_native_reference(Path(reference_root).resolve(), pdf, tmp_path)
-        print(f"{case_id} V2 reference: {source}")
-        assert [record.get("text") for record in flow.normalized_flow["records"]] == [
-            record.get("text") for record in old_flow["records"]
-        ]
-        for key in (
-            "valid_raw_word_count", "accounted_word_count", "accounted_table_word_count",
-            "unaccounted_native_word_count",
-        ):
-            assert report.data["summary"][key] == old_evidence["summary"][key]
+    texts = [record.get("text") for record in flow.normalized_flow["records"]]
+    assert len(texts) == expected["record_count"]
+    assert _digest(texts) == expected["ordered_text_sha256"]
+    for key, count in expected["word_counts"].items():
+        assert report.data["summary"][key] == count, key

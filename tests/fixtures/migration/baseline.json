@@ -1,0 +1,135 @@
+{
+  "source_manifest_sha256": "a47297830eb37af7128506cd0e5ace3b34f9818642d496b7c66758501f0b8761",
+  "providers": {
+    "rapidocr_ch_light": {
+      "enabled": true,
+      "kind": "rapidocr",
+      "params": {
+        "Rec.lang_type": "ch"
+      },
+      "predict_options": {
+        "use_det": true,
+        "use_cls": false,
+        "use_rec": true
+      }
+    },
+    "paddleocr_v5_mobile": {
+      "enabled": true,
+      "kind": "paddleocr_text",
+      "ocr_version": "PP-OCRv5",
+      "lang": "ch",
+      "device": null,
+      "use_doc_orientation_classify": false,
+      "use_doc_unwarping": false,
+      "use_textline_orientation": false,
+      "text_detection_model_name": "PP-OCRv5_mobile_det",
+      "text_recognition_model_name": "PP-OCRv5_mobile_rec",
+      "init_options": {},
+      "predict_options": {}
+    },
+    "paddleocr_vl_16": {
+      "enabled": true,
+      "kind": "paddleocr_vl",
+      "pipeline_version": "v1.6",
+      "device": null,
+      "engine": null,
+      "vl_rec_backend": null,
+      "vl_rec_server_url": null,
+      "vl_rec_api_model_name": null,
+      "vl_rec_api_key_env": "PADDLEOCR_VL_API_KEY",
+      "init_options": {},
+      "predict_options": {}
+    },
+    "docling_local": {
+      "enabled": true,
+      "kind": "docling_worker",
+      "python_executable": ".venv-docling/bin/python",
+      "preflight_timeout_seconds": 60,
+      "worker_init_timeout_seconds": 180,
+      "predict_timeout_seconds": 300,
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    },
+    "mineru_local": {
+      "enabled": false,
+      "kind": "mineru_worker",
+      "python_executable": ".venv-mineru/bin/python",
+      "backend": "pipeline",
+      "output_format": "markdown",
+      "preflight_timeout_seconds": 60,
+      "worker_init_timeout_seconds": 300,
+      "predict_timeout_seconds": 600,
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    },
+    "marker_local": {
+      "enabled": false,
+      "kind": "marker_worker",
+      "python_executable": ".venv-marker/bin/python",
+      "mode": "fast",
+      "output_format": "markdown",
+      "force_ocr": true,
+      "preflight_timeout_seconds": 60,
+      "worker_init_timeout_seconds": 300,
+      "predict_timeout_seconds": 600,
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  },
+  "prediction_sha256": {
+    "rapidocr_ch_light": "6ecb6c05b47c20b89aa5e548bdd66df9fa4dac3279dcb9a0e8a2f4015ed6178f",
+    "paddleocr_v5_mobile": "be9ce37da8b91461c2d1d844d273c0c5e414cb701db5ad946f6aff1631b24fff",
+    "paddleocr_vl_16": "c29ad87e1b17f3fcbff793ad82991d1c7399289a8e011adc269194e95f340bfe",
+    "pp_structure_v3_light": "cb26e728d86b9f0c36defb0d11986130b11609051ae678f825dd3cc49faaab0a",
+    "docling_local": "dc1f7f897508afc5e501cba61ec707864a77be0d43e296b2e50722f63a53911a",
+    "mineru_local": "a5600ab5748fba4258e0386ac3c30e1c5b16e20d4a6e55ca3f7a792467eada57",
+    "marker_local": "9c566455f7da595e26eb53ca6a329e3ceaffc1169a4ac244be353b3bb280dcd5"
+  },
+  "native": {
+    "synthetic.pdf": {
+      "input_sha256": "b375fe68d54738393f3d3ba2f4e0b84ea2ce508159cf9db5d94888767dc9ba33",
+      "page_count": 2,
+      "profile_sha256": "1aadaedcce84975f1698a0f9fba84350a4a88232e0c489fd8c5b9d23b6c4e765",
+      "snapshot_sha256": "b75044d4831900d3c7dc5705de8fb6280bb9dbf01591d6b0ffff54345f70b0fb",
+      "record_count": 12,
+      "ordered_text_sha256": "c1464e1a94def0ff827bf1b40cf1c12737324295718419b2bcf839638322a14e",
+      "word_counts": {
+        "valid_raw_word_count": 36,
+        "accounted_word_count": 36,
+        "accounted_table_word_count": 9,
+        "unaccounted_native_word_count": 0
+      }
+    },
+    "case_001.pdf": {
+      "input_sha256": "2e5df92403daf3c1ba164dc2fcfd289e602676b78dfe3e6486230d97292b8862",
+      "page_count": 30,
+      "profile_sha256": "ea5ef58e8a6908598581797790e76c86dc22441552918d32e78b6e0ed713b92a",
+      "snapshot_sha256": "7ac0fd83388cd710544615d0df10ba4f738c3887587258fa94a169ef17a5173d",
+      "record_count": 243,
+      "ordered_text_sha256": "e3513037e119395388b13bab370603525917875b3c75b1e787c0260e54d7971a",
+      "word_counts": {
+        "valid_raw_word_count": 2852,
+        "accounted_word_count": 2842,
+        "accounted_table_word_count": 1470,
+        "unaccounted_native_word_count": 10
+      }
+    },
+    "case_002.pdf": {
+      "input_sha256": "f93885a1b52ab66c70b9bbb4068e59c13d1d4750d2113fdceae59a9158010da7",
+      "page_count": 16,
+      "profile_sha256": "19f766371879b08eee1c53b108492a0718f492088287214ea3e352101953f762",
+      "snapshot_sha256": "f006e74c9a3c847b6d98c1a6dd09d64850355e0445f0313a9b00460e8504fee2",
+      "record_count": 71,
+      "ordered_text_sha256": "7985ee0b62d732e338fecbf7d76fed93408780268b5c2063c47338c55a35361c",
+      "word_counts": {
+        "valid_raw_word_count": 1231,
+        "accounted_word_count": 1231,
+        "accounted_table_word_count": 1039,
+        "unaccounted_native_word_count": 0
+      }
+    }
+  }
+}

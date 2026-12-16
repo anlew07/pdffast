@@ -8,8 +8,8 @@ __pycache__/
 .venv/
 .venv-*/
 outputs/
-benchmark/samples/*.pdf
-benchmark/samples/**/*.pdf
+# Local research materials include PDFs, spreadsheets and annotations.
+/benchmark/
 *.log
 
 

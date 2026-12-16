@@ -93,7 +93,7 @@ uv sync --locked --extra dev --extra service
 uv run pytest -q
 ```
 
-默认测试覆盖核心解析、接口和产物契约。 [真实数据回归](tests/regression/README.md) · [历史迁移测试](tests/migration/README.md)
+默认测试覆盖核心解析、接口和产物契约。[历史迁移测试](tests/migration/README.md)使用仓库自带的虚构申请书和固定对照值，无需旧项目。运行 `.venv/bin/python -m pytest -q -m migration tests/migration` 即可检查。[真实数据回归](tests/regression/README.md)另行使用本机私有样本和归档。
 
 | 目录 | 内容 |
 | --- | --- |

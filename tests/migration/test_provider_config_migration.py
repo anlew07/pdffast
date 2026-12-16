@@ -1,7 +1,6 @@
-"""Explicit opt-in comparison against the archived V2 provider registry."""
+"""Verify each retained provider against its frozen settings."""
 
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -9,15 +8,9 @@ import pytest
 pytestmark = pytest.mark.migration
 
 
-def test_retained_provider_objects_equal_explicit_reference_migration() -> None:
-    raw_root = os.environ.get("PDFFAST_REFERENCE_ROOT")
-    if not raw_root:
-        pytest.skip("PDFFAST_REFERENCE_ROOT is required for migration parity")
-
+def test_retained_provider_objects_equal_explicit_reference_migration(migration_baseline: dict) -> None:
     candidate = json.loads(Path("configs/providers.json").read_text(encoding="utf-8"))["providers"]
-    reference = json.loads(
-        (Path(raw_root) / "configs/stage9_providers_v011.json").read_text(encoding="utf-8")
-    )["providers"]
+    reference = migration_baseline["providers"]
     expected = {}
     normalized_candidate = {}
     migrated_python_paths = {
@@ -25,8 +18,8 @@ def test_retained_provider_objects_equal_explicit_reference_migration() -> None:
         "mineru_local": (".venv-mineru/bin/python", "runtimes/mineru/.venv/bin/python"),
         "marker_local": (".venv-marker/bin/python", "runtimes/marker/.venv/bin/python"),
     }
-    assert set(candidate) - set(reference) == {"indra_local"}
-    for name in set(candidate) & set(reference):
+    assert set(candidate) == set(reference) | {"indra_local"}
+    for name in reference:
         migrated = dict(reference[name])
         migrated["benchmark_enabled"] = bool(migrated.pop("enabled"))
         migrated["runtime_enabled"] = True
