@@ -186,19 +186,25 @@ def execute_provider_plan(
     prepared_inputs: set[str] = set()
     batch_history: list[dict[str, Any]] = []
 
-    def close_providers(names: list[str], *, preserve_error: bool = False) -> None:
-        cleanup_errors: list[tuple[str, BaseException]] = []
+    cleanup_errors: list[tuple[str, BaseException]] = []
+
+    def close_providers(names: list[str], *, final: bool = False) -> None:
         for name in names:
             provider = providers.pop(name)
             try:
                 provider.close()
             except BaseException as exc:
+                # 明确取消或进程中断立即停止派发。最终清理仍要尝试关闭所有已启动的引擎。
+                if not final and not isinstance(exc, Exception):
+                    raise
                 cleanup_errors.append((name, exc))
                 if observation is not None:
                     observation.failure("provider_cleanup_failed", exc, provider=name)
                 else:
                     logging.getLogger(__name__).error("Provider cleanup failed: %s", name, exc_info=True)
-        if cleanup_errors and not preserve_error:
+
+    def check_cleanup() -> None:
+        if cleanup_errors:
             failed_provider, cleanup_error = cleanup_errors[0]
             if observation is not None:
                 observation.mark_provider_cleanup_failure(failed_provider)
@@ -383,8 +389,10 @@ def execute_provider_plan(
                             accepted=accepted, completed=completed,
                             status=str(canonical.get("status") or ""),
                         )
-            # 同轮所有分组派发结束后统一释放，清理异常不能跳过同轮的其他服务商。
-            close_providers([name for name in providers if remaining[name] == 0])
+                # 本组的结果也可能排除其他候选。启动下一组前释放已无任务可达的引擎。
+                close_providers([name for name in providers if remaining[name] == 0])
+            # 清理失败仍在轮末上报，不能跳过同轮其他组，也不能进入下一轮。
+            check_cleanup()
             wave += 1
     except BaseException as exc:
         execution_error = exc
@@ -392,7 +400,9 @@ def execute_provider_plan(
             observation.failure("provider_execution_failed", exc)
         raise
     finally:
-        close_providers(list(providers), preserve_error=execution_error is not None)
+        close_providers(list(providers), final=True)
+        if execution_error is None:
+            check_cleanup()
 
     # 只有在时限内走完整条链，才能按策略记录终止保全。
     check_execution_deadline(deadline)

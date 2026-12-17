@@ -203,6 +203,86 @@ def test_worker_start_does_not_skip_a_plugins_additional_preflight(tmp_path):
         )
 
 
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_spent_provider_released_before_next_group_in_same_wave(tmp_path, cleanup_fails):
+    from pdffast.fallback.policy import ProviderExecutionPlan
+
+    first, layout = "docling_local", "mineru_local"
+    text_task = _task("text", [first, layout])
+    page_task = dict(_task("page", [layout]), capability_route="PAGE_DOCUMENT_LAYOUT_PARSE")
+    events = []
+
+    class Tracked(FakeProvider):
+        def initialize(self):
+            super().initialize()
+            events.append(("open", self.name))
+
+        def close(self):
+            super().close()
+            events.append(("close", self.name))
+            if cleanup_fails and self.name == first:
+                raise RuntimeError("first cleanup failed")
+
+    providers = {
+        first: Tracked(first, {"text": _canonical("text", first, "正文")}),
+        layout: Tracked(layout, {"page": _canonical("page", layout, "表格")}),
+    }
+
+    def run():
+        return execute_provider_plan(
+            execution_plan=ProviderExecutionPlan({"tasks": [text_task, page_task]}),
+            provider_configs={
+                first: {"kind": "docling_worker", "runtime_enabled": True},
+                layout: {"kind": "mineru_worker", "runtime_enabled": True},
+            },
+            locked_routes={"REGION_MULTIMODAL_PARSE": [first, layout], "PAGE_DOCUMENT_LAYOUT_PARSE": [layout]},
+            registry=FakeRegistry(providers), normalizer=lambda raw, task, **kwargs: raw.payload,
+            output_dir=tmp_path,
+        )
+
+    if cleanup_fails:
+        with pytest.raises(RuntimeError, match="first cleanup failed"):
+            run()
+        assert not (tmp_path / "production_execution_manifest.json").exists()
+    else:
+        result = run()
+        assert [p["selected_provider"] for p in result.selected_predictions] == [first, layout]
+    assert providers[layout].calls == ["page"]
+    assert events == [("open", first), ("close", first), ("open", layout), ("close", layout)]
+
+
+def test_cancel_during_early_close_stops_new_groups_and_reaps_pending_provider(tmp_path):
+    from pdffast.errors import ParseCancelledError
+    from pdffast.fallback.policy import ProviderExecutionPlan
+
+    held, stopping, pending = "docling_local", "mineru_local", "rapidocr_ch_light"
+
+    class CancelOnClose(FakeProvider):
+        def close(self):
+            super().close()
+            raise ParseCancelledError("cancelled during shutdown")
+
+    providers = {
+        held: FakeProvider(held, {"a": _canonical("a", held, "正文")}),
+        stopping: CancelOnClose(stopping, {"b": _canonical("b", stopping, "表格")}),
+        pending: FakeProvider(pending, {"c": _canonical("c", pending, "标题")}),
+    }
+    tasks = [_task("a", [held]), _task("b", [stopping]), _task("c", [pending, held])]
+    with pytest.raises(ParseCancelledError):
+        execute_provider_plan(
+            execution_plan=ProviderExecutionPlan({"tasks": tasks}),
+            provider_configs={
+                held: {"kind": "docling_worker", "runtime_enabled": True},
+                stopping: {"kind": "mineru_worker", "runtime_enabled": True},
+                pending: {"kind": "rapidocr", "runtime_enabled": True},
+            },
+            registry=FakeRegistry(providers), normalizer=lambda raw, task, **kwargs: raw.payload,
+            output_dir=tmp_path,
+        )
+    assert providers[held].closed == providers[stopping].closed == 1
+    assert providers[pending].initialized == 0
+
+
 @pytest.mark.parametrize("needs_last_fallback", [False, True])
 def test_release_only_when_no_task_can_still_reach_the_provider(tmp_path, needs_last_fallback):
     from pdffast.fallback.policy import ProviderExecutionPlan

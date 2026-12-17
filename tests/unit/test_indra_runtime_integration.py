@@ -5,6 +5,8 @@ No model download or network required. Real PDF smoke runs separately on Mac.
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 
 from pdffast.fallback.executor import _evaluate
@@ -202,3 +204,34 @@ def test_indra_short_ocr_has_no_false_machine_code_verification(tmp_path):
     )
     assert canonical["diagnostics"]["machine_code"]["action"] == "NONE"
     assert canonical["diagnostics"]["machine_code"]["decoded_values"] == []
+
+
+def test_indra_macos_allocator_default_is_local_to_worker(monkeypatch):
+    key = "MallocSpaceEfficient"
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delenv(key, raising=False)
+    env = {"SOME_OPTION": "yes"}
+    config = {"env": env, "runtime_environment": {}, "locked_runtime": True}
+    provider = IndraProvider("indra_local", config)
+    worker_env = provider._get_worker()._env()
+    assert worker_env[key] == "1"
+    assert worker_env["SOME_OPTION"] == "yes"
+    assert env == {"SOME_OPTION": "yes"}
+    assert config["runtime_environment"] == {}
+    assert key not in os.environ
+    assert IndraProvider("indra_local", {})._get_worker()._env()[key] == "1"
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert key not in IndraProvider("indra_local", config)._get_worker()._env()
+
+
+def test_indra_keeps_explicit_allocator_and_locked_environment(monkeypatch):
+    key = "MallocSpaceEfficient"
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv(key, "0")
+    assert IndraProvider("indra_local", {})._get_worker()._env()[key] == "0"
+    locked = {"runtime_environment": {}, "locked_runtime": True}
+    assert IndraProvider("indra_local", locked)._get_worker()._env()[key] == "1"
+    for field in ("env", "runtime_environment"):
+        provider = IndraProvider("indra_local", {**locked, field: {key: "0"}})
+        assert provider._get_worker()._env()[key] == "0"

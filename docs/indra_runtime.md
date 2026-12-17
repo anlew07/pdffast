@@ -2,7 +2,7 @@
 
 Indra 不是新的 PDF 分类器：V3 先用 pdfplumber 做原生解析，Stage 8 决定哪些
 页面/区域需要外部处理。**只有 Stage 9 的 Fallback 任务会调用 Indra OCR。**
-Worker 长期存活，模型只在首次需要时加载，复用后续任务。
+Indra Worker 首次接到任务时加载模型，供同一份文档的后续任务复用。所有候选都不再需要 Indra 时，执行器在当前组结束后回收该进程。
 
 ## 安装
 

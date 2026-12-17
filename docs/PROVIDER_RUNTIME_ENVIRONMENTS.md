@@ -25,6 +25,14 @@ checkout 根目录和 Provider 配置解析。
 
 配置中的解释器路径以项目根目录为基准。独立 Worker 脚本随 Python 包发布。Worker 的标准输出承载 JSONL 协议，标准错误的有界尾部按 Provider 记录。
 
+macOS 上，Indra Worker 默认使用 `MallocSpaceEfficient=1`，减少推理之间保留的大块空闲内存。若部署环境或 Worker 配置已指定该变量，则沿用显式值。Indra 的设置只对该子进程生效。主进程和 RapidOCR 沿用各自的环境，MinerU 按下述规则独立设置。
+
+macOS 上，MinerU 的 `pipeline` Worker 在自动选择设备或显式使用 MPS 时，默认设置 `PYTORCH_MPS_LOW_WATERMARK_RATIO=0.01`，让 MPS 尽早回收空闲缓冲。该值是[内存分配器的软水位](https://docs.pytorch.org/docs/2.14/mps_environment_variables.html)，实际占用可以超过这个值。同一子进程默认使用 `MallocSpaceEfficient=1`，减少 macOS 分配器保留的空闲内存。硬上限、设备选择、批次大小和并发数保持原样。
+
+若启动环境已指定 MPS 高水位或低水位，则 MinerU 沿用部署配置，以上两个默认值都不注入。显式指定 `MallocSpaceEfficient` 时保留该值，MPS 水位仍按原有规则处理。macOS 记录的内存占用（footprint）和常驻内存（RSS）可能向不同方向变化。按 RSS 设置资源限额时，应在目标机器上复测并发峰值。
+
+主进程沿用 pdfplumber 的坐标投影，跳过绘图标注副本，保存任务图后立即关闭像素缓冲。macOS 上，在释放整页缓存、完成单次裁剪或保存整页图后，主进程还会提示系统回收进程内的空闲内存。其他系统及缺少该接口的环境使用默认内存管理。以上 macOS 优化均不需要额外依赖。
+
 ## 2. 安装 Python 环境
 
 开发和 HTTP 服务：
@@ -106,6 +114,8 @@ Indra 和 MinerU 还声明 `model_asset_manifest`。在批准的模型版本安�
 常规预检验证身份与资产状态。正式发布验收使用 `--verify-assets` 重算冻结模型的摘要；`--probe` 额外调用 Provider 的依赖探测。真实推理验收另用代表性 PDF。
 
 解析首次调用 Indra 或 MinerU 时，由各自的 Worker 导入依赖并返回 `READY`，该进程在本次运行内复用。导入同时受预检、启动和整次解析的时限约束。收到 `READY` 后，推理使用剩余的解析预算和单次预测时限。独立部署预检和 RapidOCR 仍按原流程检查。继承这两个适配器的插件默认单独预检，避免漏掉插件新增的依赖。
+
+同一份文档按引擎分组执行。每组结束后，执行器会检查所有未完成任务的剩余候选。只要还有任务可能使用某个引擎，就保留已启动的 Worker 供后续轮次复用。确定不再需要时，在下一组启动前回收。普通清理错误在本轮结束时上报，不会发布成功结果。明确取消或中断时，立即停止派发新任务，并清理其余已启动的进程。
 
 ## 4. Marker Worker HOME 隔离
 

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
 import sys
 import tempfile
+from collections import ChainMap
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +48,19 @@ class MinerUProvider(IsolatedWorkerProvider):
         if sys.platform == "darwin":
             # 在隔离解释器导入 ONNX Runtime 前设置。
             environment["ORT_DISABLE_TELEMETRY"] = "1"
+            inherited = config.get("runtime_environment")
+            settings = ChainMap(environment, os.environ if inherited is None else inherited)
+            # 首次加载后尽早回收 MPS 空闲缓冲。只设软水位，保留部署方的水位组合。
+            if (
+                (config.get("backend") or "pipeline") == "pipeline"
+                and settings.get("MINERU_DEVICE_MODE", "mps") == "mps"
+                and "PYTORCH_MPS_LOW_WATERMARK_RATIO" not in settings
+                and "PYTORCH_MPS_HIGH_WATERMARK_RATIO" not in settings
+            ):
+                environment["PYTORCH_MPS_LOW_WATERMARK_RATIO"] = "0.01"
+                # MPS 水位不控制 macOS 分配器保留的空闲内存。
+                if "MallocSpaceEfficient" not in settings:
+                    environment["MallocSpaceEfficient"] = "1"
         return super()._default_worker_factory({**config, "env": environment})
 
     def close(self) -> None:

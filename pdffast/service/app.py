@@ -36,6 +36,7 @@ from fastapi import (
     FastAPI,
     File,
     HTTPException,
+    Response,
     UploadFile,
 )
 from pydantic import BaseModel
@@ -43,6 +44,7 @@ from pydantic import BaseModel
 from pdffast import ExecutionTimeoutError, PDFFastError, PDFFastParser
 from pdffast.runtime import cancellable_parse
 from pdffast.service.admission import ParseAdmission
+from pdffast.service.health import check_renderer
 
 
 # ============================================================
@@ -133,6 +135,7 @@ app = FastAPI(
     lifespan=service_lifespan,
 )
 app.state.parse_operations = {}
+app.state.render_probe = None
 app.state.admission = None
 
 
@@ -161,17 +164,21 @@ def create_parser() -> PDFFastParser:
 @app.get(
     "/health",
     response_model=HealthResponse,
+    responses={503: {"model": HealthResponse}},
 )
-def health() -> HealthResponse:
-    """
-    只表示 HTTP Service 已启动。
-
-    当前不代表所有 Provider / 模型均 READY。
-    """
-
-    return HealthResponse(
-        status="UP"
-    )
+async def health(response: Response) -> HealthResponse:
+    """验证当前进程可以解析并渲染内置 PDF，不加载 OCR 模型。"""
+    response.headers["Cache-Control"] = "no-store"
+    # 超时不会中断原生调用。复用尚未完成的探测，避免阻塞时堆积后台线程。
+    probe = app.state.render_probe
+    if probe is None or probe.done():
+        probe = asyncio.create_task(asyncio.to_thread(check_renderer))
+        app.state.render_probe = probe
+    done, _ = await asyncio.wait({probe}, timeout=2.0)
+    if not done or not probe.result():
+        response.status_code = 503
+        return HealthResponse(status="DOWN")
+    return HealthResponse(status="UP")
 
 
 # ============================================================

@@ -948,3 +948,88 @@ if json.loads(sys.stdin.readline())["op"] == "close":
         assert worker.start() == {"status": "READY", "telemetry_disabled": "1"}
     finally:
         provider.close()
+
+
+def test_mineru_mps_default_is_worker_local_and_uses_snapshot(monkeypatch):
+    from pdffast.providers.mineru import MinerUProvider
+
+    low = "PYTORCH_MPS_LOW_WATERMARK_RATIO"
+    high = "PYTORCH_MPS_HIGH_WATERMARK_RATIO"
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delenv(low, raising=False)
+    monkeypatch.setenv(high, "1.1")
+    monkeypatch.setenv("MallocSpaceEfficient", "0")
+    inherited = {}
+    explicit = {"MINERU_MODEL_SOURCE": "local"}
+    config = {"backend": "pipeline", "runtime_environment": inherited, "env": explicit}
+    env = MinerUProvider("mineru_local", config)._get_worker()._env()
+
+    assert env[low] == "0.01"
+    assert env.get("MallocSpaceEfficient") == "1"
+    assert os.environ["MallocSpaceEfficient"] == "0"
+    assert high not in env
+    assert env["MINERU_MODEL_SOURCE"] == "local"
+    assert env["ORT_DISABLE_TELEMETRY"] == "1"
+    assert inherited == {} and explicit == {"MINERU_MODEL_SOURCE": "local"}
+    assert low not in os.environ and os.environ[high] == "1.1"
+
+
+@pytest.mark.parametrize("source", ["env", "runtime_environment", "process"])
+@pytest.mark.parametrize("watermark", ["LOW", "HIGH"])
+def test_mineru_respects_explicit_mps_watermarks(monkeypatch, source, watermark):
+    from pdffast.providers.mineru import MinerUProvider
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    low = "PYTORCH_MPS_LOW_WATERMARK_RATIO"
+    key = f"PYTORCH_MPS_{watermark}_WATERMARK_RATIO"
+    config = {"runtime_environment": {}}
+    if source == "process":
+        monkeypatch.delenv(low, raising=False)
+        monkeypatch.setenv(key, "0.6")
+        config = {}
+    else:
+        config[source] = {key: "0.6"}
+    env = MinerUProvider("mineru_local", config)._get_worker()._env()
+    assert env[key] == "0.6"
+    inherited = os.environ if source == "process" else {}
+    assert env.get("MallocSpaceEfficient") == inherited.get("MallocSpaceEfficient")
+    if watermark == "HIGH":
+        assert low not in env
+
+
+@pytest.mark.parametrize(("platform", "backend", "device", "expected"), [
+    ("darwin", "pipeline", "mps", "0.01"),
+    ("linux", "pipeline", "cpu", None),
+    ("darwin", "vlm-auto-engine", "mps", None),
+    ("darwin", "pipeline", "cpu", None),
+])
+def test_mineru_mps_default_scope(monkeypatch, platform, backend, device, expected):
+    from pdffast.providers.mineru import MinerUProvider
+
+    monkeypatch.setattr(sys, "platform", platform)
+    config = {"backend": backend, "runtime_environment": {"MINERU_DEVICE_MODE": device}}
+    env = MinerUProvider("mineru_local", config)._get_worker()._env()
+    assert env.get("PYTORCH_MPS_LOW_WATERMARK_RATIO") == expected
+    assert env["MINERU_DEVICE_MODE"] == device
+    assert env.get("MallocSpaceEfficient") == ("1" if expected else None)
+
+
+@pytest.mark.parametrize("source", ["env", "runtime_environment", "process"])
+def test_mineru_respects_allocator_opt_out_without_losing_mps_default(monkeypatch, source):
+    from pdffast.providers.mineru import MinerUProvider
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    key = "MallocSpaceEfficient"
+    config = {"runtime_environment": {}}
+    if source == "process":
+        for name in ("MINERU_DEVICE_MODE", "PYTORCH_MPS_LOW_WATERMARK_RATIO", "PYTORCH_MPS_HIGH_WATERMARK_RATIO"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(key, "0")
+        config = {}
+    else:
+        config[source] = {key: "0"}
+
+    env = MinerUProvider("mineru_local", config)._get_worker()._env()
+
+    assert env[key] == "0"
+    assert env["PYTORCH_MPS_LOW_WATERMARK_RATIO"] == "0.01"

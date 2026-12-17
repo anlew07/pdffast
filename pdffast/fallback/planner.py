@@ -15,7 +15,7 @@ from typing import Any, Callable, Iterator
 
 import pdfplumber
 
-from pdffast._raster import PageRasterCache
+from pdffast._raster import PageRasterCache, release_raster_memory, render_page
 from pdffast.quality.gate import QualityReport
 
 LOGGER = logging.getLogger(__name__)
@@ -285,7 +285,7 @@ def _rasterize_task(page, task: dict[str, Any], path: Path, page_dpi: int, regio
     if whole_page:
         regions.close()
         clip = page.bbox
-        image = page.to_image(resolution=dpi).original
+        image = render_page(page, dpi)
     else:
         bbox = task.get("source_bbox")
         if not isinstance(bbox, dict):
@@ -293,13 +293,16 @@ def _rasterize_task(page, task: dict[str, Any], path: Path, page_dpi: int, regio
         clip = raster_safe_region_bbox(bbox, page.bbox, dpi, task_id=str(task["task_id"]))
         image = regions.crop(page, clip)
 
-    if image.width <= 0 or image.height <= 0:
-        raise ValueError(
-            f"{task['task_id']}: empty raster crop {image.size}; "
-            f"page={task['page_number']}, source_bbox={task.get('source_bbox')}, render_bbox={clip}"
-        )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    image.save(path)
+    with closing(image):
+        if image.width <= 0 or image.height <= 0:
+            raise ValueError(
+                f"{task['task_id']}: empty raster crop {image.size}; "
+                f"page={task['page_number']}, source_bbox={task.get('source_bbox')}, render_bbox={clip}"
+            )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        image.save(path)
+    if whole_page:
+        release_raster_memory()
     task["input_image"] = str(path)
     task["render"] = {"renderer": "pdfplumber", "dpi": dpi}
     if not whole_page:

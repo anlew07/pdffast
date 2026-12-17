@@ -63,7 +63,7 @@ curl -fsS -F 'file=@./document.pdf;type=application/pdf' \
   http://127.0.0.1:8020/parse > response.json
 ```
 
-`POST /parse` 返回 `schema_version`、`run_id`、`markdown`、`canonical` 和 `audit`。服务默认把结果写到 `outputs/service/<run_id>/result/`。`GET /health` 用于确认 HTTP 服务已启动。服务配置、错误处理和容器入口见 [Python 与 HTTP 接入](docs/INTEGRATION_ZH.md)。
+`POST /parse` 返回 `schema_version`、`run_id`、`markdown`、`canonical` 和 `audit`。服务默认把结果写到 `outputs/service/<run_id>/result/`。`GET /health` 会解析并渲染内置小页面，正常时返回 200，渲染异常或探测超时时返回 503。服务配置、错误处理和容器入口见 [Python 与 HTTP 接入](docs/INTEGRATION_ZH.md)。
 
 ## 输出文件
 

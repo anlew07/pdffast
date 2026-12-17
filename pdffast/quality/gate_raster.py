@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from pdffast._raster import PageRasterCache
+from pdffast._raster import PageRasterCache, render_page
 
 from .gate_page import (
     REGION_ACTION_PAGE_OCR,
@@ -106,10 +106,10 @@ def _render_region_rgb(
     dpi = _adaptive_probe_dpi(bbox, base_dpi)
     clip = (x0, top, x1, bottom)
     if raster_cache is None:
-        source = pdf_page.crop(clip, strict=False).to_image(resolution=dpi, antialias=True).original
+        source = render_page(pdf_page.crop(clip, strict=False), dpi, antialias=True)
     else:
         source = raster_cache.crop(pdf_page, clip, dpi, antialias=True)
-    image = source.convert("RGB")
+    image = source if source.mode == "RGB" else source.convert("RGB")
 
     return image, {
         "renderer": "pdfplumber_page_to_image",

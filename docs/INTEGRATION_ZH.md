@@ -96,7 +96,15 @@ curl -fsS -F 'file=@./document.pdf;type=application/pdf' \
   http://127.0.0.1:8020/parse
 ```
 
-`GET /health` 返回 `{"status":"UP"}`，表示服务可访问。解析请求使用 multipart 字段 `file`，服务将上传内容保存为临时文件并调用解析核心。响应 `schema_version` 当前为 `"1.0"`。`run_id` 由服务分配，稳定结果写在 `<PDFFAST_OUTPUT_ROOT>/<run_id>/result/`。
+每个服务进程同一时刻只允许一次 PDFium 渲染。整页、区域和健康检查共用这把锁。并发请求仍可同时进行文本提取、OCR 和结果处理。Python 和 Embedded V1 也使用同一套渲染保护，独立进程之间互不等待。
+
+`GET /health` 在当前进程内解析一页内置 PDF，渲染为 16 × 16 像素并核对黑白两个采样点。它不占解析队列名额，不读取用户文件、不写结果，也不加载或验证 OCR 模型。
+
+- 探测通过时返回 HTTP 200 和 `{"status":"UP"}`。
+- 解析或渲染异常、像素不符，或等待超过 2 秒时返回 HTTP 503 和 `{"status":"DOWN"}`。等待时间包含等候渲染锁的时间，长时间占用也可能导致短暂的 503。
+- 并发健康请求共用正在执行的探测。超时后不会强行中断原生调用。探测结束后，下次检查会重新渲染。部署时建议结合连续探测结果和实际解析失败率判断服务状态。
+
+`POST /parse` 使用 multipart 字段 `file`，服务将上传内容保存为临时文件并调用解析核心。响应 `schema_version` 当前为 `"1.0"`。`run_id` 由服务分配，稳定结果写在 `<PDFFAST_OUTPUT_ROOT>/<run_id>/result/`。
 
 文件为空或文件名缺少 PDF 后缀时返回 HTTP 400。Core 解析失败通常返回 HTTP 500，运行预算用尽返回 HTTP 504。这两类 Core 错误的响应 `detail.error` 包含 `code` 和 `stage`。
 

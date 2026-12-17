@@ -6,11 +6,16 @@
 """
 from __future__ import annotations
 
+import os
+import sys
+from typing import Any
+
 from ._worker_programs import WORKER_PROGRAM_DIRECTORY
-from ..runtime.workers import IsolatedWorkerProvider
+from ..runtime.workers import IsolatedWorkerProvider, WorkerProtocol
 
 WORKER_PROGRAM = WORKER_PROGRAM_DIRECTORY / "indra.py"
 WORKER_CODE = WORKER_PROGRAM.read_text(encoding="utf-8")
+
 
 class IndraProvider(IsolatedWorkerProvider):
     """使用 runtimes/indra/.venv，避免加载 PDFFast 或 JudgeAI 的 Python 环境。"""
@@ -22,6 +27,17 @@ class IndraProvider(IsolatedWorkerProvider):
     dependency_probe_code = (
         "import indra_ocr; print('indra-ocr=' + indra_ocr.__version__)"
     )
+
+    def _default_worker_factory(self, config: dict[str, Any]) -> WorkerProtocol:
+        # macOS 在进程启动时读取此选项。只调整 Indra 的分配器，保留部署方设置。
+        if sys.platform == "darwin":
+            inherited = config.get("runtime_environment")
+            if inherited is None:
+                inherited = os.environ
+            if "MallocSpaceEfficient" not in inherited:
+                env = {"MallocSpaceEfficient": "1", **(config.get("env") or {})}
+                config = {**config, "env": env}
+        return super()._default_worker_factory(config)
 
     def build_command(self, task):
         from pathlib import Path
