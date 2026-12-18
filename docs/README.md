@@ -10,6 +10,7 @@
 
 ## 配置与评测
 
+- [批量解析性能与稳定性实测（2026-12-17）](reviews/2026-12-17-pdffast-performance.md)汇总并发渲染、内存、吞吐量和发布前后输出对照。
 - [配置目录](../configs/README.md)说明 Provider、候选链和 Profile。
 - [Provider Runtime 环境](PROVIDER_RUNTIME_ENVIRONMENTS.md)说明主环境、隔离 Worker、模型资产和预检。
 - [Provider 插件接入](PROVIDER_PLUGINS_ZH.md)说明 Adapter、Normalizer 和显式启用方式。
